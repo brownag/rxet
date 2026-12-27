@@ -192,7 +192,7 @@ fn copy_chunks_rejects_overflow_before_write() {
 #[test]
 fn copy_chunks_rejects_short_read() {
     let mut chunks = vec![vec![1u8, 2]].into_iter().map(Some);
-    let mut out = vec![0u8; 4];
+    let mut out = [0u8; 4];
     let err = crate::transfer::copy_chunks(
         out.len(),
         4,
@@ -614,11 +614,22 @@ fn reader_finish_serializes_with_in_flight_read() {
 }
 
 #[test]
+fn relative_destination_redaction_preserves_error_words() {
+    use std::path::Path;
+
+    let text = "HTTP status mismatch at a/out.bin under a (available)";
+    let sanitized = crate::transfer::strip_dest_path(text, Path::new("a/out.bin"));
+    assert_eq!(sanitized, "HTTP status mismatch at <path> under <path> (available)");
+}
+
+#[cfg(any(unix, windows))]
+#[test]
 fn disk_write_error_enriches_errno_and_strips_dest_path() {
     use std::path::Path;
     use xet::xet_session::SessionError;
 
     let dest = Path::new("/tmp/rxet-secret-dir/.payload.bin-123.part");
+    #[cfg(unix)]
     let cases = [
         (
             "File reconstruction error: IO Error: No space left on device (os error 28) at /tmp/rxet-secret-dir/.payload.bin-123.part",
@@ -637,6 +648,21 @@ fn disk_write_error_enriches_errno_and_strips_dest_path() {
             "EROFS",
             "ReadOnlyFilesystem",
             "os error 30",
+        ),
+    ];
+    #[cfg(windows)]
+    let cases = [
+        (
+            "File reconstruction error: IO Error: Disk full (os error 112) at /tmp/rxet-secret-dir/.payload.bin-123.part",
+            "ERROR_DISK_FULL",
+            "StorageFull",
+            "os error 112",
+        ),
+        (
+            "File reconstruction error: IO Error: Access denied (os error 5) in /tmp/rxet-secret-dir",
+            "ERROR_ACCESS_DENIED",
+            "PermissionDenied",
+            "os error 5",
         ),
     ];
 
@@ -735,6 +761,12 @@ fn http_status_retry_hints_and_token_redaction() {
         assert!(formatted.contains(hint), "expected {hint} in {formatted}");
         assert!(!formatted.contains(tok), "token leaked in {formatted}");
     }
+
+    let err = SessionError::other("HTTP status client error (401 Unauthorized) at 401/out.part");
+    let formatted =
+        crate::transfer::format_session_error(&err, "finish error", tok, Some(Path::new("401/out.part")));
+    assert!(formatted.contains("HTTP 401; not retryable with current token"), "{formatted}");
+    assert!(!formatted.contains("401/out.part"), "{formatted}");
 
     assert!(crate::transfer::redact_token("Bearer rxet-secret-bearer-999", tok).contains("[REDACTED]"));
     assert_eq!(crate::transfer::redact_token("unchanged", ""), "unchanged");

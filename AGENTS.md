@@ -24,6 +24,8 @@ R --quiet --no-save -e "
 cd src/rust && cargo check
 ```
 
+Follow the [Contributing checks](README.md#contributing) before pushing Rust changes.
+
 ---
 
 ## Architecture
@@ -200,11 +202,10 @@ rxet/
 │   ├── upload.R                # xet_upload_file
 │   ├── stream.R                # xet_stream_raw, xet_stream_range
 │   ├── stream_connection.R     # xet_open_stream_connection
-│   ├── connection.R            # xet_open_connection
 │   ├── arrow.R                 # read_xet_parquet
 │   ├── spatial.R               # read_xet_raster, read_xet_vector
 │   ├── validate.R              # internal request validation (handle, hash, size, range)
-│   ├── whole_download.R        # internal shared lifecycle for the three whole-download readers
+│   ├── whole_download.R        # shared helpers for whole downloads and stream reads
 │   ├── extendr-wrappers.R      # rextendr-generated `rxet_*` bindings; do not edit
 │   └── rxet-package.R          # Package metadata
 ├── src/

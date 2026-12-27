@@ -44,9 +44,29 @@ pub(crate) fn strip_dest_path(text: &str, dest: &Path) -> String {
 
     let mut out = text.to_string();
     for candidate in candidates {
-        if out.contains(&candidate) {
+        if Path::new(&candidate).is_absolute() {
             out = out.replace(&candidate, "<path>");
+            continue;
         }
+
+        let mut redacted = String::new();
+        let mut copied = 0;
+        let is_path_char = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
+        for (start, _) in out.match_indices(&candidate) {
+            let end = start + candidate.len();
+            let before = out[..start].chars().next_back();
+            let after = out[end..].chars().next();
+            if before.is_some_and(|c| is_path_char(c) || matches!(c, '/' | '\\'))
+                || after.is_some_and(is_path_char)
+            {
+                continue;
+            }
+            redacted.push_str(&out[copied..start]);
+            redacted.push_str("<path>");
+            copied = end;
+        }
+        redacted.push_str(&out[copied..]);
+        out = redacted;
     }
     out
 }
@@ -241,13 +261,13 @@ pub(crate) fn format_session_error(
     dest: Option<&Path>,
 ) -> String {
     let mut sanitized = redact_token(&err.to_string(), token);
+    let status = extract_http_status(&sanitized);
     if let Some(path) = dest {
         sanitized = strip_dest_path(&sanitized, path);
         if let Some(ctx) = disk_write_context(matches!(err, SessionError::Io(_)), &sanitized) {
             return redact_token(&format!("{label}: {ctx}: {sanitized}"), token);
         }
     }
-    let status = extract_http_status(&sanitized);
     if let Some((status, hint)) = http_retry_hint(status, err) {
         let tag = match status {
             Some(code) => format!("HTTP {code}; {hint}"),
@@ -266,7 +286,7 @@ pub(crate) fn format_download_error(
     token: &str,
     dest: &Path,
 ) -> String {
-    let sanitized = strip_dest_path(&redact_token(&err.to_string(), token), dest);
+    let sanitized = redact_token(&err.to_string(), token);
     if let Some(msg) = size_mismatch_message(expected, &sanitized) {
         return redact_token(&msg, token);
     }

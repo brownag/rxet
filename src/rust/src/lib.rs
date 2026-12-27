@@ -188,7 +188,7 @@ fn acquire_client(handle: &str) -> extendr_api::Result<Arc<XetClient>> {
     CLIENTS
         .acquire(handle)
         .map_err(Error::Other)?
-        .ok_or_else(|| Error::Other(format!("invalid or closed client handle")))
+        .ok_or_else(|| Error::Other("invalid or closed client handle".to_string()))
 }
 
 /// Converts an R double to a whole u64, rejecting non-finite, negative, fractional or >= 2^64 values.
@@ -274,7 +274,7 @@ fn rxet_close_client(handle: &str) -> extendr_api::Result<()> {
     CLIENTS
         .remove(handle)
         .map_err(Error::Other)?
-        .ok_or_else(|| Error::Other(format!("invalid or already-closed client handle")))?;
+        .ok_or_else(|| Error::Other("invalid or already-closed client handle".to_string()))?;
     Ok(())
 }
 

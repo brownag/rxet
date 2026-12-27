@@ -234,6 +234,9 @@ See [NEWS.md](NEWS.md) for release notes.
 
 ## Contributing
 
+Before pushing Rust changes, run `cargo clippy --locked --all-targets -- -D warnings`
+from `src/rust`.
+
 Fork, branch, add tests under `tests/testthat/`, make sure
 `devtools::check()` passes, then open a pull request.
 

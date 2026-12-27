@@ -162,7 +162,8 @@ test_that("download stream completes after xet_client_close mid-transfer", {
 
   uploader <- xet_client_new(h$endpoint, "local-test-token")
   on.exit(tryCatch(xet_client_close(uploader), error = function(e) NULL), add = TRUE)
-  bytes <- make_fixture_bytes(262144L, seed = 21L)
+  # Larger than the initial reader window so the tail requires another fetch.
+  bytes <- make_fixture_bytes(2L * 1024L * 1024L, seed = 21L)
   info <- upload_fixture(uploader, bytes)
   xet_client_close(uploader)
 
