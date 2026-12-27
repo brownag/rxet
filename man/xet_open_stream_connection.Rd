@@ -20,7 +20,7 @@ seekable connection, such as \code{arrow::read_parquet()}.
 }
 \description{
 Returns a seekable, read-only R connection that fetches bytes from Xet as
-they are requested. Unlike \code{\link[=xet_open_connection]{xet_open_connection()}}, the file is never
+they are requested. Unlike \code{\link[=xet_stream_raw]{xet_stream_raw()}}, the file is never
 downloaded whole and never held in memory.
 }
 \details{
@@ -53,6 +53,6 @@ close(conn)
 }
 }
 \seealso{
-\code{\link[=xet_open_connection]{xet_open_connection()}} for a connection over a whole in-memory
-copy, and \code{\link[=xet_stream_range]{xet_stream_range()}} for one explicit byte range.
+\code{\link[=xet_stream_raw]{xet_stream_raw()}} for a whole in-memory copy, and
+\code{\link[=xet_stream_range]{xet_stream_range()}} for one explicit byte range.
 }
