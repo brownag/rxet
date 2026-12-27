@@ -56,7 +56,7 @@
 #' )
 #' }
 #'
-#' @seealso [xet_open_connection()], `arrow::read_parquet()` for Arrow options
+#' @seealso [xet_open_stream_connection()], `arrow::read_parquet()` for Arrow options
 #' @export
 read_xet_parquet <- function(handle, file_hash, file_size, ...) {
   .rxet_require_pkg("arrow", "read_xet_parquet")

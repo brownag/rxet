@@ -1,7 +1,7 @@
 #' Open a lazily downloaded connection to a Xet file
 #'
 #' Returns a seekable, read-only R connection that fetches bytes from Xet as
-#' they are requested. Unlike [xet_open_connection()], the file is never
+#' they are requested. Unlike [xet_stream_raw()], the file is never
 #' downloaded whole and never held in memory.
 #'
 #' @param handle Character string handle from [xet_client_new()]
@@ -32,8 +32,8 @@
 #'
 #' **Status:** Experimental pending live evidence.
 #'
-#' @seealso [xet_open_connection()] for a connection over a whole in-memory
-#'   copy, and [xet_stream_range()] for one explicit byte range.
+#' @seealso [xet_stream_raw()] for a whole in-memory copy, and
+#'   [xet_stream_range()] for one explicit byte range.
 #' @export
 #' @examples
 #' \dontrun{

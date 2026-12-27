@@ -86,18 +86,6 @@ test_that("xet_stream_range rejects an empty range and an end past EOF", {
   expect_error(xet_stream_range(client, info$hash, info$file_size, 0, info$file_size + 1))
 })
 
-test_that("xet_open_connection reads 64 KiB byte-identical and closes cleanly", {
-  skip_without_local_cas()
-  client <- start_download_client()$client
-
-  bytes <- make_fixture_bytes(65536L)
-  info <- upload_fixture(client, bytes)
-
-  conn <- xet_open_connection(client, info$hash, 65536)
-  expect_identical(readBin(conn, "raw", 65536L), bytes)
-  expect_no_error(close(conn))
-})
-
 test_that("disk download leaves no .part file beside dest", {
   skip_without_local_cas()
   client <- start_download_client()$client

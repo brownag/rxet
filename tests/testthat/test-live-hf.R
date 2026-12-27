@@ -107,17 +107,6 @@ test_that("live range reads return Parquet PAR1 magic at head and tail", {
   )
 })
 
-test_that("live connection reads LIVE_HASH byte-identical to the raw read and closes", {
-  skip_if_not(identical(Sys.getenv("RXET_LIVE_TESTS"), "1"), "live tests are opt-in: set RXET_LIVE_TESTS=1")
-  skip_if_not(is_compiled(), "Rust extension not available")
-
-  client <- start_live_client()
-  raw_bytes <- xet_stream_raw(client, LIVE_HASH, LIVE_SIZE)
-  conn <- xet_open_connection(client, LIVE_HASH, LIVE_SIZE)
-  expect_identical(readBin(conn, "raw", LIVE_SIZE), raw_bytes)
-  expect_no_error(close(conn))
-})
-
 test_that("live download of LIVE_MULTI_HASH is 16777216 bytes with the hub LFS sha256", {
   skip_if_not(identical(Sys.getenv("RXET_LIVE_TESTS"), "1"), "live tests are opt-in: set RXET_LIVE_TESTS=1")
   skip_if_not(is_compiled(), "Rust extension not available")

@@ -48,22 +48,6 @@ test_that("read_xet_parquet closes its connection on success", {
   expect_true(closed)
 })
 
-test_that("xet_open_connection bytes equal the downloaded fixture bytes", {
-  skip_without_local_cas()
-  client <- start_fixture_client()
-  info <- serve_fixture(client, "small.parquet")
-
-  conn <- xet_open_connection(client, info$hash, info$file_size)
-  on.exit(close(conn), add = TRUE)
-  streamed <- readBin(conn, "raw", as.integer(info$file_size))
-
-  dest <- tempfile(fileext = ".parquet")
-  on.exit(unlink(dest), add = TRUE)
-  xet_download_file(client, info$hash, info$file_size, dest)
-  expect_identical(streamed, readBin(dest, "raw", file.size(dest)))
-  expect_identical(info$file_size, as.numeric(file.size(fixture_path("small.parquet"))))
-})
-
 test_that("read_xet_raster returns the 16x16 GeoTIFF without dest_path, persisting in tempdir", {
   skip_without_local_cas()
   skip_if_not_installed("terra")

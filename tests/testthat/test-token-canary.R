@@ -231,23 +231,6 @@ test_that("term fetch 403: xet_stream_range error has no canary", {
   expect_true(any(grepl("^status 403", out$reqs)))
 })
 
-test_that("term fetch 401: xet_open_connection error has no canary", {
-  skip_if_not(is_compiled(), "Rust extension not available")
-  skip_if_not_installed("processx")
-  out <- run_canary_case(function(client) xet_open_connection(client, FAULT_HASH, FAULT_TERM_LEN))
-  expect_no_canary(out)
-  expect_true(any(grepl("^status 401", out$reqs)))
-})
-
-test_that("term fetch 403: xet_open_connection error has no canary", {
-  skip_if_not(is_compiled(), "Rust extension not available")
-  skip_if_not_installed("processx")
-  out <- run_canary_case(function(client) xet_open_connection(client, FAULT_HASH, FAULT_TERM_LEN),
-                         start = start_403)
-  expect_no_canary(out)
-  expect_true(any(grepl("^status 403", out$reqs)))
-})
-
 test_that("term fetch 401: read_xet_parquet error has no canary", {
   skip_if_not(is_compiled(), "Rust extension not available")
   skip_if_not_installed("processx")
