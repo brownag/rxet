@@ -104,24 +104,6 @@ fn size_mismatch_message_other_panic_is_none() {
 }
 
 #[test]
-fn map_download_error_maps_mismatch_and_prefixes_other() {
-    let release = "Internal error: File size mismatch: expected 10 bytes but downloaded 8 bytes";
-    assert_eq!(
-        crate::transfer::map_download_error(10, "download error", release),
-        "downloaded size does not match file_size: expected 10 bytes, got 8 bytes"
-    );
-    let panic_form = "task 1 panicked with message \"assertion `left == right` failed\n  left: 8\n right: 10\"";
-    assert_eq!(
-        crate::transfer::map_download_error(10, "finish error", panic_form),
-        "downloaded size does not match file_size: expected 10 bytes, got 8 bytes"
-    );
-    assert_eq!(
-        crate::transfer::map_download_error(10, "download error", "network reset"),
-        "download error: network reset"
-    );
-}
-
-#[test]
 fn copy_chunks_fills_multiple_chunks_in_order() {
     let mut chunks = vec![vec![1u8, 2], vec![3, 4, 5]].into_iter().map(Some);
     let mut out = vec![0u8; 5];
@@ -618,7 +600,7 @@ fn relative_destination_redaction_preserves_error_words() {
     use std::path::Path;
 
     let text = "HTTP status mismatch at a/out.bin under a (available)";
-    let sanitized = crate::transfer::strip_dest_path(text, Path::new("a/out.bin"));
+    let (_, sanitized) = crate::transfer::strip_dest_path(text, Path::new("a/out.bin"));
     assert_eq!(sanitized, "HTTP status mismatch at <path> under <path> (available)");
 }
 
@@ -676,6 +658,13 @@ fn disk_write_error_enriches_errno_and_strips_dest_path() {
         assert!(!formatted.contains("/tmp/rxet-secret-dir"), "{formatted}");
         assert!(!formatted.contains(".payload.bin-123.part"), "{formatted}");
     }
+
+    let code = if cfg!(windows) { 5 } else { 13 };
+    let err = SessionError::from(std::io::Error::from_raw_os_error(code));
+    let path = format!("{code}/out.part");
+    let formatted =
+        crate::transfer::format_session_error(&err, "finish error", "", Some(Path::new(&path)));
+    assert!(formatted.contains(&format!("os error {code}")), "{formatted}");
 
     let wz = SessionError::from(std::io::Error::new(
         std::io::ErrorKind::WriteZero,
@@ -768,6 +757,13 @@ fn http_status_retry_hints_and_token_redaction() {
     assert!(formatted.contains("HTTP 401; not retryable with current token"), "{formatted}");
     assert!(!formatted.contains("401/out.part"), "{formatted}");
 
+    let err = SessionError::other("network reset at tmp/status 503/out.part");
+    let formatted = crate::transfer::format_session_error(
+        &err, "finish error", tok, Some(Path::new("tmp/status 503/out.part")),
+    );
+    assert!(!formatted.contains("HTTP 503"), "{formatted}");
+    assert!(!formatted.contains("status 503"), "{formatted}");
+
     assert!(crate::transfer::redact_token("Bearer rxet-secret-bearer-999", tok).contains("[REDACTED]"));
     assert_eq!(crate::transfer::redact_token("unchanged", ""), "unchanged");
 
@@ -784,6 +780,12 @@ fn http_status_retry_hints_and_token_redaction() {
     assert!(out.contains("HTTP 401"), "{out}");
     assert!(!out.contains(tok), "{out}");
     assert!(out.contains("[REDACTED]"), "{out}");
+
+    let reset = SessionError::other("network reset");
+    assert_eq!(
+        crate::transfer::format_download_error(100, &reset, "download error", tok, dest),
+        format!("download error: {reset}")
+    );
 }
 
 #[test]

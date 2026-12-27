@@ -47,8 +47,9 @@ xet_download_file <- function(handle, hash, file_size, dest_path) {
 
   rxet_download_file(handle, hash, file_size, tmp)
 
-  if (!file.rename(tmp, dest_path)) {
-    stop(sprintf("could not move download into place: %s", dest_path))
+  # file.rename() includes both local paths in its failure warning.
+  if (!suppressWarnings(file.rename(tmp, dest_path))) {
+    stop("could not move download into place", call. = FALSE)
   }
   invisible(dest_path)
 }

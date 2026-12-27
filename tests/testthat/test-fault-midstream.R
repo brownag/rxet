@@ -56,6 +56,30 @@ test_that("mid-stream term drop: xet_stream_raw errors and returns no value", {
   expect_true(any(grepl("^GET /xorb/", out$reqs)))
 })
 
+test_that("failed publication preserves the destination and removes the staged download", {
+  dir <- tempfile("rxet-publish-")
+  dir.create(dir)
+  on.exit(unlink(dir, recursive = TRUE), add = TRUE)
+  dest <- file.path(dir, "out.bin")
+  existing <- file.path(dest, "existing")
+
+  testthat::local_mocked_bindings(
+    rxet_download_file = function(handle, hash, file_size, tmp) {
+      writeBin(as.raw(1), tmp)
+      dir.create(dest)
+      writeLines("keep", existing)
+    },
+    .package = "rxet"
+  )
+
+  expect_no_warning(expect_error(
+    xet_download_file("test-handle", strrep("a", 64), 1, dest),
+    "^could not move download into place$"
+  ))
+  expect_identical(readLines(existing), "keep")
+  expect_length(list.files(dir, all.files = TRUE, pattern = "\\.part$"), 0)
+})
+
 test_that("unwritable destination: xet_download_file reports OS error without path leak", {
   skip_if_not(is_compiled(), "Rust extension not available")
   skip_if_not_installed("processx")

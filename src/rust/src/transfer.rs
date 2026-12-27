@@ -3,7 +3,7 @@
 use extendr_api::prelude::*;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use xet::xet_session::{SessionError, XetDownloadStreamGroup, XetFileInfo, XetSession};
+use xet::xet_session::{SessionError, XetDownloadStream, XetDownloadStreamGroup, XetFileInfo, XetSession};
 
 /// Redacts exact occurrences of a non-empty bearer token from error text.
 pub(crate) fn redact_token(text: &str, token: &str) -> String {
@@ -30,8 +30,9 @@ fn push_safe_parent(candidates: &mut Vec<String>, path: &Path) {
     }
 }
 
-/// Replaces occurrences of `dest`, its absolute form, and safe parent directories with `<path>`.
-pub(crate) fn strip_dest_path(text: &str, dest: &Path) -> String {
+/// Returns details for classification and display. Full paths cannot supply
+/// error codes; bare relative parent names can also be legitimate diagnostic text.
+pub(crate) fn strip_dest_path(text: &str, dest: &Path) -> (String, String) {
     let mut candidates = vec![dest.to_string_lossy().into_owned()];
     push_safe_parent(&mut candidates, dest);
     if let Ok(abs) = std::path::absolute(dest) {
@@ -43,32 +44,42 @@ pub(crate) fn strip_dest_path(text: &str, dest: &Path) -> String {
     candidates.dedup();
 
     let mut out = text.to_string();
+    let mut relative_parents = Vec::new();
     for candidate in candidates {
         if Path::new(&candidate).is_absolute() {
             out = out.replace(&candidate, "<path>");
+        } else if candidate.contains(['/', '\\']) {
+            out = replace_relative_path(&out, &candidate);
+        } else {
+            relative_parents.push(candidate);
+        }
+    }
+    let detail = out.clone();
+    for parent in relative_parents {
+        out = replace_relative_path(&out, &parent);
+    }
+    (detail, out)
+}
+
+fn replace_relative_path(text: &str, candidate: &str) -> String {
+    let mut redacted = String::new();
+    let mut copied = 0;
+    let is_path_char = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
+    for (start, _) in text.match_indices(candidate) {
+        let end = start + candidate.len();
+        let before = text[..start].chars().next_back();
+        let after = text[end..].chars().next();
+        if before.is_some_and(|c| is_path_char(c) || matches!(c, '/' | '\\'))
+            || after.is_some_and(is_path_char)
+        {
             continue;
         }
-
-        let mut redacted = String::new();
-        let mut copied = 0;
-        let is_path_char = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
-        for (start, _) in out.match_indices(&candidate) {
-            let end = start + candidate.len();
-            let before = out[..start].chars().next_back();
-            let after = out[end..].chars().next();
-            if before.is_some_and(|c| is_path_char(c) || matches!(c, '/' | '\\'))
-                || after.is_some_and(is_path_char)
-            {
-                continue;
-            }
-            redacted.push_str(&out[copied..start]);
-            redacted.push_str("<path>");
-            copied = end;
-        }
-        redacted.push_str(&out[copied..]);
-        out = redacted;
+        redacted.push_str(&text[copied..start]);
+        redacted.push_str("<path>");
+        copied = end;
     }
-    out
+    redacted.push_str(&text[copied..]);
+    redacted
 }
 
 fn os_error_code_name(code: i32) -> Option<&'static str> {
@@ -260,13 +271,26 @@ pub(crate) fn format_session_error(
     token: &str,
     dest: Option<&Path>,
 ) -> String {
-    let mut sanitized = redact_token(&err.to_string(), token);
-    let status = extract_http_status(&sanitized);
+    format_transfer_detail(err, label, token, dest, redact_token(&err.to_string(), token))
+}
+
+fn format_transfer_detail(
+    err: &SessionError,
+    label: &str,
+    token: &str,
+    dest: Option<&Path>,
+    mut sanitized: String,
+) -> String {
+    let status;
     if let Some(path) = dest {
-        sanitized = strip_dest_path(&sanitized, path);
-        if let Some(ctx) = disk_write_context(matches!(err, SessionError::Io(_)), &sanitized) {
+        let (detail, display) = strip_dest_path(&sanitized, path);
+        sanitized = display;
+        if let Some(ctx) = disk_write_context(matches!(err, SessionError::Io(_)), &detail) {
             return redact_token(&format!("{label}: {ctx}: {sanitized}"), token);
         }
+        status = extract_http_status(&detail);
+    } else {
+        status = extract_http_status(&sanitized);
     }
     if let Some((status, hint)) = http_retry_hint(status, err) {
         let tag = match status {
@@ -290,7 +314,7 @@ pub(crate) fn format_download_error(
     if let Some(msg) = size_mismatch_message(expected, &sanitized) {
         return redact_token(&msg, token);
     }
-    format_session_error(err, label, token, Some(dest))
+    format_transfer_detail(err, label, token, Some(dest), sanitized)
 }
 
 /// Builds a download stream group using the client's endpoint and static bearer token.
@@ -308,6 +332,19 @@ pub(crate) fn build_download_stream_group(
         .map_err(|e| format_session_error(&e, "build download stream group error", token, None))
 }
 
+fn start_download_stream(
+    group: &XetDownloadStreamGroup,
+    info: XetFileInfo,
+    range: Option<Range<u64>>,
+    token: &str,
+) -> Result<XetDownloadStream, String> {
+    let mut stream = group
+        .download_stream_blocking(info, range)
+        .map_err(|e| format_session_error(&e, "download stream error", token, None))?;
+    stream.start();
+    Ok(stream)
+}
+
 /// Fetches one byte range `[start, end)` on `group` into a `Vec<u8>`.
 /// Rejects responses longer than `end - start`; short-read checks are left to the caller.
 pub(crate) fn fetch_stream_range(
@@ -318,10 +355,7 @@ pub(crate) fn fetch_stream_range(
     token: &str,
 ) -> Result<Vec<u8>, String> {
     let expected = end - start;
-    let mut stream = group
-        .download_stream_blocking(info, Some(start..end))
-        .map_err(|e| format_session_error(&e, "download stream error", token, None))?;
-    stream.start();
+    let mut stream = start_download_stream(group, info, Some(start..end), token)?;
 
     let mut buf = Vec::with_capacity(expected as usize);
     while let Some(chunk) = stream
@@ -426,11 +460,7 @@ pub(crate) fn stream_to_raw(
         .map(|r| r.end - r.start)
         .unwrap_or(total_size);
     let info = XetFileInfo::new(file_hash.to_string(), total_size);
-    let mut stream = group
-        .download_stream_blocking(info, range)
-        .map_err(|e| Error::Other(format_session_error(&e, "download stream error", token, None)))?;
-
-    stream.start();
+    let mut stream = start_download_stream(group, info, range, token).map_err(Error::Other)?;
 
     fill_raw(out, expected, file_hash, || {
         stream
@@ -481,16 +511,6 @@ pub(crate) fn size_mismatch_message(expected: u64, err_text: &str) -> Option<Str
     Some(format!(
         "downloaded size does not match file_size: expected {expected} bytes, got {actual} bytes"
     ))
-}
-
-/// Maps a file-download error to a plain size-mismatch message when recognized,
-/// or prefixes it with `label`.
-#[cfg(test)]
-pub(crate) fn map_download_error(expected: u64, label: &str, err_text: &str) -> String {
-    match size_mismatch_message(expected, err_text) {
-        Some(msg) => msg,
-        None => format!("{label}: {err_text}"),
-    }
 }
 
 /// Downloads one file to `dest` via a fresh file download group.
