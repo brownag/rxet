@@ -55,3 +55,35 @@ test_that("mid-stream term drop: xet_stream_raw errors and returns no value", {
   expect_lt(out$elapsed, 60)
   expect_true(any(grepl("^GET /xorb/", out$reqs)))
 })
+
+test_that("unwritable destination: xet_download_file reports OS error without path leak", {
+  skip_if_not(is_compiled(), "Rust extension not available")
+  skip_if_not_installed("processx")
+  skip_on_os("windows")
+
+  dir <- tempfile("rxet-ro-")
+  dir.create(dir)
+  on.exit({
+    Sys.chmod(dir, "0755")
+    unlink(dir, recursive = TRUE)
+  }, add = TRUE)
+  Sys.chmod(dir, "0555")
+  skip_if(file.access(dir, 2) == 0, "directory remains writable (e.g., running as root)")
+
+  dest <- file.path(dir, "out.bin")
+  out <- run_fault_case(function(client) {
+    xet_download_file(client, FAULT_HASH, FAULT_TERM_LEN, dest)
+    NULL
+  })
+
+  expect_s3_class(out$res, "error")
+  msg <- conditionMessage(out$res)
+  expect_match(msg, "disk write failed")
+  expect_match(msg, "EACCES|PermissionDenied|os error 13")
+  expect_false(grepl(dest, msg, fixed = TRUE))
+  expect_false(grepl(dir, msg, fixed = TRUE))
+  expect_false(grepl(FAULT_TOKEN, msg, fixed = TRUE))
+  expect_lt(out$elapsed, 60)
+  expect_false(file.exists(dest))
+  expect_length(list.files(dir, all.files = TRUE, pattern = "\\.part$"), 0)
+})
