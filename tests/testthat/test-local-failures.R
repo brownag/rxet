@@ -59,6 +59,8 @@ test_that("invalid hash: xet_download_file errors and leaves no dest or .part", 
   )
   expect_s3_class(err, "error")
   expect_false(grepl("rxet-leak-canary-7f3a", conditionMessage(err), fixed = TRUE))
+  expect_false(grepl(dest, conditionMessage(err), fixed = TRUE))
+  expect_false(grepl(dir, conditionMessage(err), fixed = TRUE))
   expect_false(file.exists(dest))
   expect_length(list.files(dir, all.files = TRUE, pattern = "\\.part$"), 0)
 })
@@ -97,6 +99,8 @@ test_that("size mismatch: download with wrong file_size errors, never writes tru
   expect_match(conditionMessage(err), "expected 65537 bytes, got 65536 bytes", fixed = TRUE)
   expect_false(grepl("Internal error|panic", conditionMessage(err)))
   expect_false(grepl("rxet-leak-canary-7f3a", conditionMessage(err), fixed = TRUE))
+  expect_false(grepl(dest, conditionMessage(err), fixed = TRUE))
+  expect_false(grepl(dir, conditionMessage(err), fixed = TRUE))
   expect_false(file.exists(dest))
   expect_length(list.files(dir, all.files = TRUE, pattern = "\\.part$"), 0)
 })
@@ -140,7 +144,46 @@ test_that("endpoint down mid-session: download errors within 60 s and leaves no 
   expect_s3_class(err, "error")
   expect_lt(elapsed, 60)
   expect_false(grepl("rxet-leak-canary-7f3a", conditionMessage(err), fixed = TRUE))
+  expect_false(grepl(dest, conditionMessage(err), fixed = TRUE))
+  expect_false(grepl(dir, conditionMessage(err), fixed = TRUE))
   expect_false(file.exists(dest))
+})
+
+test_that("unwritable destination: xet_download_file reports OS error without path leak", {
+  skip_without_local_cas()
+  skip_on_os("windows")
+  client <- start_failure_client("rxet-leak-canary-7f3a")
+
+  bytes <- make_fixture_bytes(64L)
+  info <- upload_fixture(client, bytes)
+
+  dir <- tempfile("rxet-ro-")
+  dir.create(dir)
+  on.exit({
+    Sys.chmod(dir, "0755")
+    unlink(dir, recursive = TRUE)
+  }, add = TRUE)
+  Sys.chmod(dir, "0555")
+  skip_if(file.access(dir, 2) == 0, "directory remains writable (e.g., running as root)")
+
+  dest <- file.path(dir, "out.bin")
+  err <- tryCatch(
+    {
+      xet_download_file(client, info$hash, info$file_size, dest)
+      NULL
+    },
+    error = function(e) e
+  )
+
+  expect_s3_class(err, "error")
+  msg <- conditionMessage(err)
+  expect_match(msg, "disk write failed")
+  expect_match(msg, "EACCES|PermissionDenied|os error 13")
+  expect_false(grepl(dest, msg, fixed = TRUE))
+  expect_false(grepl(dir, msg, fixed = TRUE))
+  expect_false(grepl("rxet-leak-canary-7f3a", msg, fixed = TRUE))
+  expect_false(file.exists(dest))
+  expect_length(list.files(dir, all.files = TRUE, pattern = "\\.part$"), 0)
 })
 
 test_that("local server process is not alive after stop_local_cas", {

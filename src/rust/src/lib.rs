@@ -25,6 +25,7 @@ struct XetClient {
 struct XetStreamSource {
     group: XetDownloadStreamGroup,
     info: XetFileInfo,
+    token: String,
 }
 
 impl RangeSource for XetStreamSource {
@@ -33,11 +34,14 @@ impl RangeSource for XetStreamSource {
         if std::env::var("RXET_DEBUG").map(|v| v == "1").unwrap_or(false) {
             rprintln!("xet reader fetch {}..{}", start, end);
         }
-        transfer::fetch_stream_range(&self.group, self.info.clone(), start, end)
+        transfer::fetch_stream_range(&self.group, self.info.clone(), start, end, &self.token)
     }
 
     fn finish(&self) -> Result<(), String> {
-        self.group.finish_blocking().map(|_| ()).map_err(|e| e.to_string())
+        self.group
+            .finish_blocking()
+            .map(|_| ())
+            .map_err(|e| transfer::format_session_error(&e, "stream finish error", &self.token, None))
     }
 }
 
@@ -81,8 +85,11 @@ fn rxet_open_reader(handle: &str, file_hash: &str, file_size: f64) -> extendr_ap
         )
         .map_err(Error::Other)?;
 
-        let source: Box<dyn RangeSource + Send + Sync> =
-            Box::new(XetStreamSource { group, info: XetFileInfo::new(file_hash.to_string(), size) });
+        let source: Box<dyn RangeSource + Send + Sync> = Box::new(XetStreamSource {
+            group,
+            info: XetFileInfo::new(file_hash.to_string(), size),
+            token: client.token.clone(),
+        });
         let reader = WindowedReader::new(source, size);
 
         let key = Uuid::new_v4().to_string();
@@ -294,7 +301,7 @@ fn rxet_stream_raw(
         )
         .map_err(Error::Other)?;
 
-        transfer::stream_to_raw(&group, file_hash, size_bytes, None, &mut out)?;
+        transfer::stream_to_raw(&group, file_hash, size_bytes, None, &client.token, &mut out)?;
 
         Ok(out)
     }))
@@ -343,7 +350,7 @@ fn rxet_stream_range(
         )
         .map_err(Error::Other)?;
 
-        transfer::stream_to_raw(&group, file_hash, total, Some(start..end), &mut out)?;
+        transfer::stream_to_raw(&group, file_hash, total, Some(start..end), &client.token, &mut out)?;
 
         Ok(out)
     }))
@@ -388,19 +395,45 @@ fn rxet_upload_file(handle: &str, src_path: &str) -> extendr_api::Result<Robj> {
         let commit = client
             .session
             .new_upload_commit()
-            .map_err(|e| Error::Other(format!("upload commit error: {}", e)))?
+            .map_err(|e| {
+                Error::Other(transfer::format_session_error(
+                    &e,
+                    "upload commit error",
+                    &client.token,
+                    None,
+                ))
+            })?
             .with_endpoint(&client.endpoint)
             .with_token_info(&client.token, u64::MAX)
             .build_blocking()
-            .map_err(|e| Error::Other(format!("build upload commit error: {}", e)))?;
+            .map_err(|e| {
+                Error::Other(transfer::format_session_error(
+                    &e,
+                    "build upload commit error",
+                    &client.token,
+                    None,
+                ))
+            })?;
 
         let _upload = commit
             .upload_from_path_blocking(src, Sha256Policy::Skip)
-            .map_err(|e| Error::Other(format!("upload error: {}", e)))?;
+            .map_err(|e| {
+                Error::Other(transfer::format_session_error(
+                    &e,
+                    "upload error",
+                    &client.token,
+                    None,
+                ))
+            })?;
 
-        let report = commit
-            .commit_blocking()
-            .map_err(|e| Error::Other(format!("commit error: {}", e)))?;
+        let report = commit.commit_blocking().map_err(|e| {
+            Error::Other(transfer::format_session_error(
+                &e,
+                "commit error",
+                &client.token,
+                None,
+            ))
+        })?;
 
         if report.uploads.len() != 1 {
             return Err(Error::Other(format!(

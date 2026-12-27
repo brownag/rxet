@@ -2,8 +2,276 @@
 
 use extendr_api::prelude::*;
 use std::ops::Range;
-use std::path::PathBuf;
-use xet::xet_session::{XetDownloadStreamGroup, XetFileInfo, XetSession};
+use std::path::{Path, PathBuf};
+use xet::xet_session::{SessionError, XetDownloadStreamGroup, XetFileInfo, XetSession};
+
+/// Redacts exact occurrences of a non-empty bearer token from error text.
+pub(crate) fn redact_token(text: &str, token: &str) -> String {
+    if token.is_empty() || !text.contains(token) {
+        text.to_string()
+    } else {
+        text.replace(token, "[REDACTED]")
+    }
+}
+
+fn push_safe_parent(candidates: &mut Vec<String>, path: &Path) {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty()
+            && parent != Path::new(".")
+            && parent.parent().is_some()
+        {
+            candidates.push(parent.to_string_lossy().into_owned());
+            if let Ok(canon) = parent.canonicalize() {
+                if canon.parent().is_some() {
+                    candidates.push(canon.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+}
+
+/// Replaces occurrences of `dest`, its absolute form, and safe parent directories with `<path>`.
+pub(crate) fn strip_dest_path(text: &str, dest: &Path) -> String {
+    let mut candidates = vec![dest.to_string_lossy().into_owned()];
+    push_safe_parent(&mut candidates, dest);
+    if let Ok(abs) = std::path::absolute(dest) {
+        candidates.push(abs.to_string_lossy().into_owned());
+        push_safe_parent(&mut candidates, &abs);
+    }
+    candidates.retain(|s| !s.is_empty());
+    candidates.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    candidates.dedup();
+
+    let mut out = text.to_string();
+    for candidate in candidates {
+        if out.contains(&candidate) {
+            out = out.replace(&candidate, "<path>");
+        }
+    }
+    out
+}
+
+fn os_error_code_name(code: i32) -> Option<&'static str> {
+    #[cfg(unix)]
+    {
+        match code {
+            1 => return Some("EPERM"),
+            2 => return Some("ENOENT"),
+            5 => return Some("EIO"),
+            13 => return Some("EACCES"),
+            17 => return Some("EEXIST"),
+            20 => return Some("ENOTDIR"),
+            21 => return Some("EISDIR"),
+            22 => return Some("EINVAL"),
+            23 => return Some("ENFILE"),
+            24 => return Some("EMFILE"),
+            27 => return Some("EFBIG"),
+            28 => return Some("ENOSPC"),
+            30 => return Some("EROFS"),
+            32 => return Some("EPIPE"),
+            #[cfg(target_os = "linux")]
+            122 => return Some("EDQUOT"),
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd",
+                target_os = "dragonfly"
+            ))]
+            69 => return Some("EDQUOT"),
+            _ => {}
+        }
+    }
+    #[cfg(windows)]
+    {
+        match code {
+            2 => return Some("ERROR_FILE_NOT_FOUND"),
+            3 => return Some("ERROR_PATH_NOT_FOUND"),
+            5 => return Some("ERROR_ACCESS_DENIED"),
+            19 => return Some("ERROR_WRITE_PROTECT"),
+            32 => return Some("ERROR_SHARING_VIOLATION"),
+            112 => return Some("ERROR_DISK_FULL"),
+            183 => return Some("ERROR_ALREADY_EXISTS"),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_os_error_code(text: &str) -> Option<i32> {
+    for part in text.split("(os error ").skip(1) {
+        if let Some((digits, _)) = part.split_once(')') {
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+                if let Ok(code) = digits.parse::<i32>() {
+                    return Some(code);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn disk_write_context(is_io_variant: bool, text: &str) -> Option<String> {
+    let looks_like_io = is_io_variant
+        || text.contains("IO Error:")
+        || text.contains("I/O error:")
+        || text.contains("write_vectored returned 0");
+    if !looks_like_io {
+        return None;
+    }
+    if let Some(code) = extract_os_error_code(text) {
+        let kind = std::io::Error::from_raw_os_error(code).kind();
+        let mut parts = Vec::with_capacity(3);
+        if let Some(sym) = os_error_code_name(code) {
+            parts.push(sym.to_string());
+        }
+        parts.push(format!("{kind:?}"));
+        parts.push(format!("os error {code}"));
+        return Some(format!("disk write failed ({})", parts.join(", ")));
+    }
+    let kind_hint = if text.contains("write_vectored returned 0") {
+        Some("WriteZero")
+    } else if text.contains("No space left on device") {
+        Some("StorageFull")
+    } else if text.contains("Permission denied") {
+        Some("PermissionDenied")
+    } else if text.contains("Read-only file system") {
+        Some("ReadOnlyFilesystem")
+    } else {
+        None
+    };
+    match kind_hint {
+        Some(kind) => Some(format!("disk write failed ({kind})")),
+        None => Some("disk write failed".to_string()),
+    }
+}
+
+fn parse_http_status_at(s: &str) -> Option<u16> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 3 || !bytes[..3].iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if bytes.len() > 3 && bytes[3].is_ascii_digit() {
+        return None;
+    }
+    let code = s[..3].parse::<u16>().ok()?;
+    (100..=599).contains(&code).then_some(code)
+}
+
+/// Extracts an unambiguous HTTP status code (100..=599) from an error string.
+pub(crate) fn extract_http_status(text: &str) -> Option<u16> {
+    for prefix in [
+        "HTTP status client error (",
+        "HTTP status server error (",
+        "HTTP status redirection (",
+        "HTTP status informational (",
+        "HTTP status unknown status (",
+    ] {
+        for rest in text.split(prefix).skip(1) {
+            if let Some(code) = parse_http_status_at(rest) {
+                return Some(code);
+            }
+        }
+    }
+    for rest in text.split("HTTP/").skip(1) {
+        if let Some((_, after_ver)) = rest.split_once(' ') {
+            if let Some(code) = parse_http_status_at(after_ver) {
+                return Some(code);
+            }
+        }
+    }
+    for rest in text.split("HTTP ").skip(1) {
+        if let Some(code) = parse_http_status_at(rest) {
+            return Some(code);
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    for prefix in ["status code ", "status "] {
+        for rest in lower.split(prefix).skip(1) {
+            if let Some(code) = parse_http_status_at(rest) {
+                return Some(code);
+            }
+        }
+    }
+    None
+}
+
+/// Maps an extracted HTTP status and `hf-xet` `SessionError` variant to a retry hint.
+/// `hf-xet 1.7.0` does not expose `Retry-After` headers, so no delay value is synthesized.
+pub(crate) fn http_retry_hint(
+    status: Option<u16>,
+    err: &SessionError,
+) -> Option<(Option<u16>, &'static str)> {
+    match (status, err) {
+        (Some(429), _) | (None, SessionError::RateLimited(_)) => {
+            Some((Some(429), "retryable: rate limited; back off before retrying"))
+        }
+        (Some(501), _) => {
+            Some((Some(501), "not retryable: server does not implement this request"))
+        }
+        (Some(code @ 500..=599), _) => {
+            Some((Some(code), "retryable: transient server error"))
+        }
+        (None, SessionError::ServerError(_)) => {
+            Some((None, "retryable: transient server error (HTTP 5xx)"))
+        }
+        (Some(408), _) => Some((Some(408), "retryable: request timed out")),
+        (None, SessionError::Timeout(_)) => Some((None, "retryable: request timed out")),
+        (Some(401), _) => {
+            Some((Some(401), "not retryable with current token: refresh credentials"))
+        }
+        (None, SessionError::Authentication(_)) => {
+            Some((None, "not retryable with current token: refresh credentials"))
+        }
+        (Some(403), _) => Some((Some(403), "not retryable: access forbidden")),
+        (Some(404), _) => Some((Some(404), "not retryable: resource not found")),
+        (None, SessionError::NotFound(_)) => Some((None, "not retryable: resource not found")),
+        (Some(416), _) => Some((Some(416), "not retryable: range not satisfiable")),
+        (Some(code @ 400..=499), _) => Some((Some(code), "not retryable: client error")),
+        _ => None,
+    }
+}
+
+/// Formats an `hf-xet` error with token redaction, optional destination path stripping,
+/// OS-level disk-write context (only when `dest.is_some()`), and HTTP status/retry hints.
+pub(crate) fn format_session_error(
+    err: &SessionError,
+    label: &str,
+    token: &str,
+    dest: Option<&Path>,
+) -> String {
+    let mut sanitized = redact_token(&err.to_string(), token);
+    if let Some(path) = dest {
+        sanitized = strip_dest_path(&sanitized, path);
+        if let Some(ctx) = disk_write_context(matches!(err, SessionError::Io(_)), &sanitized) {
+            return redact_token(&format!("{label}: {ctx}: {sanitized}"), token);
+        }
+    }
+    let status = extract_http_status(&sanitized);
+    if let Some((status, hint)) = http_retry_hint(status, err) {
+        let tag = match status {
+            Some(code) => format!("HTTP {code}; {hint}"),
+            None => hint.to_string(),
+        };
+        return redact_token(&format!("{label}: [{tag}] {sanitized}"), token);
+    }
+    redact_token(&format!("{label}: {sanitized}"), token)
+}
+
+/// Formats a file-download error, keeping plain size-mismatch phrasing ahead of other enrichment.
+pub(crate) fn format_download_error(
+    expected: u64,
+    err: &SessionError,
+    label: &str,
+    token: &str,
+    dest: &Path,
+) -> String {
+    let sanitized = strip_dest_path(&redact_token(&err.to_string(), token), dest);
+    if let Some(msg) = size_mismatch_message(expected, &sanitized) {
+        return redact_token(&msg, token);
+    }
+    format_session_error(err, label, token, Some(dest))
+}
 
 /// Builds a download stream group using the client's endpoint and static bearer token.
 pub(crate) fn build_download_stream_group(
@@ -13,11 +281,11 @@ pub(crate) fn build_download_stream_group(
 ) -> Result<XetDownloadStreamGroup, String> {
     session
         .new_download_stream_group()
-        .map_err(|e| format!("download stream group error: {}", e))?
+        .map_err(|e| format_session_error(&e, "download stream group error", token, None))?
         .with_endpoint(endpoint)
         .with_token_info(token, u64::MAX)
         .build_blocking()
-        .map_err(|e| format!("build download stream group error: {}", e))
+        .map_err(|e| format_session_error(&e, "build download stream group error", token, None))
 }
 
 /// Fetches one byte range `[start, end)` on `group` into a `Vec<u8>`.
@@ -27,17 +295,18 @@ pub(crate) fn fetch_stream_range(
     info: XetFileInfo,
     start: u64,
     end: u64,
+    token: &str,
 ) -> Result<Vec<u8>, String> {
     let expected = end - start;
     let mut stream = group
         .download_stream_blocking(info, Some(start..end))
-        .map_err(|e| format!("download stream error: {}", e))?;
+        .map_err(|e| format_session_error(&e, "download stream error", token, None))?;
     stream.start();
 
     let mut buf = Vec::with_capacity(expected as usize);
     while let Some(chunk) = stream
         .blocking_next()
-        .map_err(|e| format!("stream read error: {}", e))?
+        .map_err(|e| format_session_error(&e, "stream read error", token, None))?
     {
         buf.extend_from_slice(&chunk);
         if buf.len() as u64 > expected {
@@ -129,6 +398,7 @@ pub(crate) fn stream_to_raw(
     file_hash: &str,
     total_size: u64,
     range: Option<Range<u64>>,
+    token: &str,
     out: &mut Robj,
 ) -> extendr_api::Result<()> {
     let expected = range
@@ -138,7 +408,7 @@ pub(crate) fn stream_to_raw(
     let info = XetFileInfo::new(file_hash.to_string(), total_size);
     let mut stream = group
         .download_stream_blocking(info, range)
-        .map_err(|e| Error::Other(format!("download stream error: {}", e)))?;
+        .map_err(|e| Error::Other(format_session_error(&e, "download stream error", token, None)))?;
 
     stream.start();
 
@@ -146,7 +416,7 @@ pub(crate) fn stream_to_raw(
         stream
             .blocking_next()
             .map(|chunk| chunk.map(|bytes| bytes.to_vec()))
-            .map_err(|e| format!("stream read error: {}", e))
+            .map_err(|e| format_session_error(&e, "stream read error", token, None))
     })
 }
 
@@ -195,6 +465,7 @@ pub(crate) fn size_mismatch_message(expected: u64, err_text: &str) -> Option<Str
 
 /// Maps a file-download error to a plain size-mismatch message when recognized,
 /// or prefixes it with `label`.
+#[cfg(test)]
 pub(crate) fn map_download_error(expected: u64, label: &str, err_text: &str) -> String {
     match size_mismatch_message(expected, err_text) {
         Some(msg) => msg,
@@ -214,19 +485,19 @@ pub(crate) fn download_file_to_path(
     let info = XetFileInfo::new(hash.to_string(), file_size);
     let group = session
         .new_file_download_group()
-        .map_err(|e| format!("download group error: {}", e))?
+        .map_err(|e| format_session_error(&e, "download group error", token, Some(&dest)))?
         .with_endpoint(endpoint)
         .with_token_info(token, u64::MAX)
         .build_blocking()
-        .map_err(|e| format!("build download group error: {}", e))?;
+        .map_err(|e| format_session_error(&e, "build download group error", token, Some(&dest)))?;
 
     group
-        .download_file_to_path_blocking(info, dest)
-        .map_err(|e| map_download_error(file_size, "download error", &e.to_string()))?;
+        .download_file_to_path_blocking(info, dest.clone())
+        .map_err(|e| format_download_error(file_size, &e, "download error", token, &dest))?;
 
     group
         .finish_blocking()
-        .map_err(|e| map_download_error(file_size, "finish error", &e.to_string()))?;
+        .map_err(|e| format_download_error(file_size, &e, "finish error", token, &dest))?;
 
     Ok(())
 }

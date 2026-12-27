@@ -612,3 +612,161 @@ fn reader_finish_serializes_with_in_flight_read() {
     assert!(finished.load(Ordering::SeqCst));
     worker.join().unwrap();
 }
+
+#[test]
+fn disk_write_error_enriches_errno_and_strips_dest_path() {
+    use std::path::Path;
+    use xet::xet_session::SessionError;
+
+    let dest = Path::new("/tmp/rxet-secret-dir/.payload.bin-123.part");
+    let cases = [
+        (
+            "File reconstruction error: IO Error: No space left on device (os error 28) at /tmp/rxet-secret-dir/.payload.bin-123.part",
+            "ENOSPC",
+            "StorageFull",
+            "os error 28",
+        ),
+        (
+            "File reconstruction error: IO Error: Permission denied (os error 13) in /tmp/rxet-secret-dir",
+            "EACCES",
+            "PermissionDenied",
+            "os error 13",
+        ),
+        (
+            "File reconstruction error: IO Error: Read-only file system (os error 30) at /tmp/rxet-secret-dir/.payload.bin-123.part",
+            "EROFS",
+            "ReadOnlyFilesystem",
+            "os error 30",
+        ),
+    ];
+
+    for (raw, errno, kind, code) in cases {
+        let err = SessionError::from(std::io::Error::other(raw));
+        let formatted = crate::transfer::format_session_error(&err, "finish error", "tok-secret", Some(dest));
+        assert!(formatted.contains("disk write failed"), "{formatted}");
+        assert!(formatted.contains(errno), "expected {errno} in {formatted}");
+        assert!(formatted.contains(kind), "expected {kind} in {formatted}");
+        assert!(formatted.contains(code), "expected {code} in {formatted}");
+        assert!(!formatted.contains("/tmp/rxet-secret-dir"), "{formatted}");
+        assert!(!formatted.contains(".payload.bin-123.part"), "{formatted}");
+    }
+
+    let wz = SessionError::from(std::io::Error::new(
+        std::io::ErrorKind::WriteZero,
+        "write_vectored returned 0 with non-empty buffers",
+    ));
+    let formatted = crate::transfer::format_session_error(&wz, "finish error", "", Some(dest));
+    assert!(formatted.contains("disk write failed (WriteZero)"), "{formatted}");
+}
+
+#[test]
+fn network_os_error_without_dest_is_not_labeled_disk_write() {
+    use xet::xet_session::SessionError;
+
+    let err = SessionError::from(std::io::Error::other("Connection refused (os error 111)"));
+    let formatted = crate::transfer::format_session_error(&err, "stream read error", "tok", None);
+    assert!(!formatted.contains("disk write failed"), "{formatted}");
+    assert!(formatted.contains("Connection refused (os error 111)"), "{formatted}");
+}
+
+#[test]
+fn extract_http_status_matches_only_http_forms() {
+    assert_eq!(
+        crate::transfer::extract_http_status("Request error: HTTP status client error (401 Unauthorized)"),
+        Some(401)
+    );
+    assert_eq!(
+        crate::transfer::extract_http_status("HTTP status server error (503 Service Unavailable)"),
+        Some(503)
+    );
+    assert_eq!(
+        crate::transfer::extract_http_status("HTTP/1.1 429 Too Many Requests"),
+        Some(429)
+    );
+    assert_eq!(
+        crate::transfer::extract_http_status("HTTP 502 Bad Gateway"),
+        Some(502)
+    );
+    assert_eq!(
+        crate::transfer::extract_http_status("unexpected status code 403"),
+        Some(403)
+    );
+    assert_eq!(
+        crate::transfer::extract_http_status("expected 500 bytes, got 404"),
+        None
+    );
+    assert_eq!(
+        crate::transfer::extract_http_status("domain: http://127.0.0.1:50012/xorb/term"),
+        None
+    );
+    assert_eq!(
+        crate::transfer::extract_http_status("os error 404"),
+        None
+    );
+    assert_eq!(
+        crate::transfer::extract_http_status("status 4010"),
+        None
+    );
+}
+
+#[test]
+fn http_status_retry_hints_and_token_redaction() {
+    use std::path::Path;
+    use xet::xet_session::SessionError;
+
+    let tok = "rxet-secret-bearer-999";
+    let dest = Path::new("/tmp/rxet-http-dir/.out.part");
+    let cases = [
+        ("Request error: HTTP status client error (401 Unauthorized) tok=rxet-secret-bearer-999", "HTTP 401", "not retryable with current token"),
+        ("Request error: HTTP status client error (403 Forbidden)", "HTTP 403", "not retryable: access forbidden"),
+        ("Request error: HTTP status client error (404 Not Found)", "HTTP 404", "not retryable: resource not found"),
+        ("Request error: HTTP status client error (416 Range Not Satisfiable)", "HTTP 416", "not retryable: range not satisfiable"),
+        ("Request error: HTTP status client error (429 Too Many Requests)", "HTTP 429", "retryable: rate limited"),
+        ("Request error: HTTP status server error (500 Internal Server Error)", "HTTP 500", "retryable: transient server error"),
+        ("Request error: HTTP status server error (501 Not Implemented)", "HTTP 501", "not retryable: server does not implement"),
+        ("Request error: HTTP status server error (503 Service Unavailable)", "HTTP 503", "retryable: transient server error"),
+        ("Request error: HTTP status client error (408 Request Timeout)", "HTTP 408", "retryable: request timed out"),
+    ];
+
+    for (raw, status_tag, hint) in cases {
+        let err = SessionError::other(raw);
+        let formatted = crate::transfer::format_session_error(&err, "finish error", tok, Some(dest));
+        assert!(formatted.contains(status_tag), "expected {status_tag} in {formatted}");
+        assert!(formatted.contains(hint), "expected {hint} in {formatted}");
+        assert!(!formatted.contains(tok), "token leaked in {formatted}");
+    }
+
+    assert!(crate::transfer::redact_token("Bearer rxet-secret-bearer-999", tok).contains("[REDACTED]"));
+    assert_eq!(crate::transfer::redact_token("unchanged", ""), "unchanged");
+
+    let mismatch = SessionError::other(
+        "File size mismatch: expected 65537 bytes but downloaded 65536 bytes tok=rxet-secret-bearer-999",
+    );
+    assert_eq!(
+        crate::transfer::format_download_error(65537, &mismatch, "finish error", tok, dest),
+        "downloaded size does not match file_size: expected 65537 bytes, got 65536 bytes"
+    );
+
+    let err_with_token = SessionError::other("HTTP status client error (401 Unauthorized) rxet-secret-bearer-999");
+    let out = crate::transfer::format_download_error(100, &err_with_token, "finish error", tok, dest);
+    assert!(out.contains("HTTP 401"), "{out}");
+    assert!(!out.contains(tok), "{out}");
+    assert!(out.contains("[REDACTED]"), "{out}");
+}
+
+#[test]
+fn http_retry_hint_uses_error_variants_without_numeric_status() {
+    use xet::xet_session::SessionError;
+
+    // `SessionError` is `#[non_exhaustive]` and variants are constructed via `From` impls here.
+    let timeout = SessionError::from(std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out"));
+    assert!(crate::transfer::http_retry_hint(None, &timeout).is_none());
+    assert_eq!(
+        crate::transfer::http_retry_hint(Some(429), &SessionError::other("busy")),
+        Some((Some(429), "retryable: rate limited; back off before retrying"))
+    );
+    assert_eq!(
+        crate::transfer::http_retry_hint(Some(400), &SessionError::other("bad request")),
+        Some((Some(400), "not retryable: client error"))
+    );
+}
