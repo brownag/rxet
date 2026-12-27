@@ -127,19 +127,22 @@ test_that("failed download cycles return FD and thread counts to baseline with n
   skip_if_not(is_compiled(), "Rust extension not available")
   skip_without_proc_self()
 
-  warm <- make_stress_client("https://example.com")
-  xet_client_close(warm)
-  Sys.sleep(0.05)
-
-  base_fds <- proc_fd_count()
-  base_threads <- proc_thread_count()
-
   dir <- tempfile("rxet-stress-dl-")
   dir.create(dir)
   on.exit(unlink(dir, recursive = TRUE), add = TRUE)
   dest <- file.path(dir, "out.bin")
   endpoint <- sprintf("http://127.0.0.1:%d", stress_closed_port())
   hash <- strrep("a", 64)
+
+  # One warmup failed download initializes hf-xet's global runtime threads/FDs
+  # before capturing the baseline for leak detection across repeated cycles.
+  warm <- make_stress_client(endpoint)
+  tryCatch(xet_download_file(warm, hash, 1024, dest), error = function(e) NULL)
+  xet_client_close(warm)
+  Sys.sleep(0.05)
+
+  base_fds <- proc_fd_count()
+  base_threads <- proc_thread_count()
 
   for (i in seq_len(5L)) {
     client <- make_stress_client(endpoint)
