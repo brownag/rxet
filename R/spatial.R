@@ -89,8 +89,7 @@ read_xet_raster <- function(handle, file_hash, file_size, ..., dest_path = NULL)
     handle, file_hash, file_size,
     reader = function(path) terra::rast(path, ...),
     dest_path = dest_path,
-    keep = TRUE,
-    via = "file"
+    keep = TRUE
   )
 }
 
@@ -172,7 +171,6 @@ read_xet_vector <- function(handle, file_hash, file_size, ext = NULL, ...) {
   .rxet_whole_download(
     handle, file_hash, file_size,
     reader = function(path) sf::st_read(path, ...),
-    ext = ext,
-    via = "file"
+    ext = ext
   )
 }

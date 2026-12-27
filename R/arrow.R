@@ -61,11 +61,10 @@
 read_xet_parquet <- function(handle, file_hash, file_size, ...) {
   .rxet_require_pkg("arrow", "read_xet_parquet")
 
-  # Arrow closes the connection it reads; .rxet_whole_download() closes it only
+  # Arrow closes the connection it reads; .rxet_stream_read() closes it only
   # when reading fails before arrow gets to it.
-  .rxet_whole_download(
+  .rxet_stream_read(
     handle, file_hash, file_size,
-    reader = function(conn) arrow::read_parquet(conn, ...),
-    via = "stream"
+    reader = function(conn) arrow::read_parquet(conn, ...)
   )
 }
