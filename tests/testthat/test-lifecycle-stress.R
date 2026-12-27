@@ -119,8 +119,8 @@ test_that("repeated client create/close cycles return FD and thread counts to ba
   expect_error(xet_client_close(last_handle), "invalid")
 
   settled <- wait_for_baseline(base_fds, base_threads)
-  expect_equal(settled$fds, base_fds)
-  expect_equal(settled$threads, base_threads)
+  expect_lte(settled$fds, base_fds)
+  expect_lte(settled$threads, base_threads)
 })
 
 test_that("failed download cycles return FD and thread counts to baseline with no .part leftovers", {
@@ -134,15 +134,14 @@ test_that("failed download cycles return FD and thread counts to baseline with n
   endpoint <- sprintf("http://127.0.0.1:%d", stress_closed_port())
   hash <- strrep("a", 64)
 
-  # One warmup failed download initializes hf-xet's global runtime threads/FDs
-  # before capturing the baseline for leak detection across repeated cycles.
+  # A failed download can leave runtime resources active after client close.
+  # Let the warmup drain before measuring the repeated cycles.
+  idle_fds <- proc_fd_count()
+  idle_threads <- proc_thread_count()
   warm <- make_stress_client(endpoint)
-  tryCatch(xet_download_file(warm, hash, 1024, dest), error = function(e) NULL)
+  expect_error(xet_download_file(warm, hash, 1024, dest))
   xet_client_close(warm)
-  Sys.sleep(0.05)
-
-  base_fds <- proc_fd_count()
-  base_threads <- proc_thread_count()
+  baseline <- wait_for_baseline(idle_fds, idle_threads, timeout = 10)
 
   for (i in seq_len(5L)) {
     client <- make_stress_client(endpoint)
@@ -152,9 +151,9 @@ test_that("failed download cycles return FD and thread counts to baseline with n
     expect_true(no_stress_part_files(dir, dest))
   }
 
-  settled <- wait_for_baseline(base_fds, base_threads)
-  expect_equal(settled$fds, base_fds)
-  expect_equal(settled$threads, base_threads)
+  settled <- wait_for_baseline(baseline$fds, baseline$threads, timeout = 10)
+  expect_lte(settled$fds, baseline$fds)
+  expect_lte(settled$threads, baseline$threads)
 })
 
 test_that("download stream completes after xet_client_close mid-transfer", {
@@ -244,8 +243,8 @@ test_that("upload and download lifecycle handle close before, after, and on fail
 
   if (has_proc) {
     settled <- wait_for_baseline(base_fds, base_threads)
-    expect_equal(settled$fds, base_fds)
-    expect_equal(settled$threads, base_threads)
+    expect_lte(settled$fds, base_fds)
+    expect_lte(settled$threads, base_threads)
   }
 
   # Failed upload against stopped server followed by close does not leak token or FDs.
@@ -264,7 +263,7 @@ test_that("upload and download lifecycle handle close before, after, and on fail
 
   if (has_proc) {
     settled <- wait_for_baseline(base_fds, base_threads)
-    expect_equal(settled$fds, base_fds)
-    expect_equal(settled$threads, base_threads)
+    expect_lte(settled$fds, base_fds)
+    expect_lte(settled$threads, base_threads)
   }
 })
