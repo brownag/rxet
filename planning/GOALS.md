@@ -1,58 +1,72 @@
 # Project Goals (`planning/GOALS.md`)
 
-Last Updated: 2026-11-09
-Source State: `planning/STATE_13.md` (G2 shipped, commits `ffebca3`..`60d6b40`); `planning/ARCHITECTURE_REVIEW_2026-11-05.md` (converted from `architecture-review-20261105-063946.html`, status check 2026-11-09); `planning/ARCHITECTURE_REVIEW.md` (2026-10-22, folded in)
+Last Updated: 2026-12-27
+Source State: `planning/STATE_14.md` (PR #3 review resolved, commits `adb09e5`..`061865a`, plus `ae3f05b`..`4cfee41`); `planning/ROADMAP.md`; full workspace audit 2026-12-27.
 
-Dependency graph: G3 is unblocked (G2 shipped). G5 is soft-dependent on G3 (its trigger). G4 is independent. G1, G2, G7 and G8 are pruned as shipped.
+Dependency graph:
+- `G3 -> [G5, G9, G10]` (G3 unblocks splitting `R/whole_download.R`, finalizing Roadmap/README support-tier docs, and releasing v0.4.0 with one connection constructor).
+- `G4 -> [G11, G12]` (centralizing Rust transfer construction and error mapping makes OS-level disk error context and HTTP status/retry hints single-point changes).
+- `G11 -> [G13]` (OS-level disk error context defines what the unwritable-destination fault test asserts).
+- `G14` is independent. `G6` is deferred. `G1`, `G2`, `G7`, and `G8` are pruned as shipped.
 
 ## Circled Goal (Active)
 
-- **[G3]** One exported connection constructor: `xet_open_stream_connection()` is the only public connection constructor. It is lazy where R allows (R >= 4.3) and `xet_open_connection()` is removed or becomes internal.
-  - Why now: G2 is shipped, so the lazy path has one owner and one size. The eager `xet_open_connection()` is the last duplicate. Nothing in `R/` calls it, yet `R/stream.R:15`, `R/arrow.R:54` and `R/connection.R` still point readers at it ahead of the lazy path. Removing it also satisfies G5's trigger, so G5 can follow.
+- **[G3]** One exported connection constructor: `xet_open_stream_connection()` is the only public connection constructor; `xet_open_connection()` is removed or becomes internal, ADR 0009 records the export-set change, and all references in `R/`, `README.Rmd`, `README.md`, and `tests/` point to the streaming constructor.
+  - Why now: ADR 0008 (R >= 4.3 floor) is already shipped on `v040`. Removing `xet_open_connection()` before v0.4.0 merges unblocks G5, lets G9 record the final export count once, and avoids shipping a duplicate constructor in G10.
   - Exit criteria:
-    - `NAMESPACE` exports one connection constructor. `export(xet_open_connection)` is gone, or the function is internal.
-    - A new ADR (0008) records the export-set change as an amendment to ADR 0001/0004. The function is Experimental-tier, so the breaking change is cheap.
-    - `R/stream.R:15`, `R/arrow.R:54`, `README.md` and `tests/testthat/test-whole-download.R:63-77` no longer point at the eager path. The dead mock test goes.
-    - The constructor requires R >= 4.3 and errors clearly below that. No `rawConnection` fallback. The ADR records this, and the roxygen and README say so.
-    - `Rscript -e 'devtools::test()'` passes with `RXET_LOCAL_CAS_SERVER` set, and `R CMD INSTALL .` exits 0.
-  - ADR 0008 (R >= 4.3 floor) is written. The export-set change needs its own ADR, 0009.
-  - First action: draft `docs/decisions/0009-*.md` that names the surviving constructor. Then grep `xet_open_connection` across `R/`, `README.md`, `NAMESPACE` and `tests/` to list every caller before editing.
-  - Decided 2026-11-09: require R >= 4.3 for the constructor, no `rawConnection` fallback.
-  - Package floor raised to R >= 4.3.0 in the same change (2026-11-09): `DESCRIPTION`, both READMEs and a NEWS development section. The R-side version guard and the C pre-4.3 stub are removed as dead code. `devtools::test(filter = "connection")` passes with and without `RXET_LOCAL_CAS_SERVER`. Uncommitted.
+    - `docs/decisions/0009-*.md` records the export-set change amending ADR 0001/0004.
+    - `NAMESPACE` exports only `xet_open_stream_connection()` (no `export(xet_open_connection)`).
+    - `grep -rn "xet_open_connection" R/ NAMESPACE README.md README.Rmd tests/` shows no stale public references.
+    - `R CMD INSTALL .`, `cd src/rust && cargo test`, and `RXET_LOCAL_CAS_SERVER=... Rscript -e 'devtools::test()'` pass with 0 failures.
+  - First action: draft `docs/decisions/0009-single-connection-constructor.md` deciding whether `xet_open_connection()` is removed outright or kept internal, then update `R/connection.R` and its callers.
 
 ## Sequenced Goals (Dependency DAG)
 
-- **[G5]** Split the whole-download module's `via` switch. Parquet gets its own helper on the stream path, and raster and vector stay on the temp-file path. Validation runs once per entry point.
-  - Depends on: G3 (soft, its trigger)
-  - Notes: `R/whole_download.R` still branches on `via = c("stream", "file")`. `R/arrow.R:64` uses `"stream"`, `R/spatial.R:65,148` use `"file"`. Validation runs in the shared function and again inside each branch's connection or file call.
+- **[G5]** Split the whole-download module's `via` switch: `R/whole_download.R` no longer branches on `via = c("stream", "file")`; Parquet uses a dedicated stream-connection helper while raster and vector share the temp-file helper, and input validation runs once per entry point.
+  - Depends on: G3
+
+- **[G9]** Sync Roadmap and support-tier documentation: `planning/ROADMAP.md` reflects the current release and exported function count, and README support tiers match `NAMESPACE` exports.
+  - Depends on: G3
+
+- **[G10]** Release v0.4.0 and validate three-OS CI matrix: the `v040` branch (including `DESCRIPTION`) is merged to `main`, the three-OS `R-CMD-check` workflow passes green with `local_cas_server` on Ubuntu, macOS, and Windows, and `R CMD check --no-manual` reports 0 errors/warnings/notes.
+  - Depends on: G3, G9
+
+- **[G4]** Unified Rust transfer module: a dedicated Rust transfer module owns `new_download_stream_group()` construction, optional byte-range pumping into R `raw()` vectors, and `size_mismatch_message()` mapping; `XetReader`, `rxet_stream_raw`, `rxet_stream_range`, and `rxet_download_file` in `src/rust/src/lib.rs` all delegate to it with `cargo test` and `devtools::test()` passing.
+  - Notes: The `end <= start` range-rule alignment is already shipped (`src/rust/src/lib.rs:404`). Remaining duplication: `new_download_stream_group()` at lines 97, 358, 424 and `size_mismatch_message()` at line 455.
+
+- **[G11]** OS-level error context on disk write failures: disk write failures during `xet_download_file()` include OS-level context (e.g. `ENOSPC`, `EACCES`) without leaking the destination path, verified by unit tests.
+  - Depends on: G4
+
+- **[G12]** HTTP status and retry hints in transfer errors: transfer errors surface HTTP status codes and retry hints wherever `hf-xet`'s error type exposes them, without leaking bearer tokens, verified by fault-server tests.
+  - Depends on: G4
+
+- **[G13]** Fault-server test for mid-transfer unwritable destination: the offline fault-server suite tests a destination directory becoming unwritable mid-transfer and verifies an error is raised with no leftover `.part` or destination file.
+  - Depends on: G11
 
 ## Independent Backlog
 
-- **[G4]** One Rust transfer module builds the download group, pumps optional byte ranges into an R raw vector, and owns the size-mismatch error mapping. `xet_stream_raw`, `xet_stream_range`, `xet_open_reader` and `xet_download_file` all call it.
-  - Notes: the range rule is decided. On 2026-11-07 the user kept the R rule, which rejects `end == start` (`R/validate.R:46`). The Rust side (`src/rust/src/lib.rs`, `rxet_stream_range`) still accepts `end == start`. That gap is recorded as a skip in the tests. Aligning Rust to the R rule is the first step of this goal, and it is small.
-  - Still duplicated: the `new_download_stream_group()` builder appears at `src/rust/src/lib.rs:97` (`XetReader` fetch), `:356` (`rxet_stream_raw`) and `:421` (`rxet_stream_range`). `number_after` and `size_mismatch_message` (`lib.rs:446-452`) remain in the extendr binding file.
-  - Folded from: 2026-10-22 candidate 3, and 2026-11-05 candidate 4.
+- **[G14]** Lifecycle stress tests: tests exercise repeated `xet_client_new()` / `xet_client_close()` cycles asserting file descriptor and thread counts return to baseline, and cover closing a client during an active upload as well as download.
 
 ## Deferred
 
-- **[G6]** Classed client object: `R/client.R` returns a validated object instead of a bare character handle, so closed or invented handles are caught in R.
+- **[G6]** Classed client object: `xet_client_new()` returns a validated classed R object instead of a bare character UUID so closed or invented handles are caught in R before reaching Rust.
   - Trigger: a handle misuse (closed or invented handle reaching Rust) is reported as a bug.
-  - Notes: from 2026-10-22 candidate 4. Speculative. It contradicts the opaque-UUID handle design in AGENTS.md and the public API in ADR 0001/0004, so reopening it needs a new ADR.
+  - Notes: Contradicts the opaque-UUID handle design in `AGENTS.md` and ADR 0001/0004; reopening requires a new ADR.
 
 ## Blocked / Pruned
 
 - **[G2]** The stream connection module owns the open, size and close lifetime of a lazy range reader, and the C connection is tested offline through its closure seam.
   - Status: Pruned (shipped, 2026-11-08)
-  - Reason: `ffebca3` (reader owns size), `f98b732` (close releases the reader at once), `37279bf` (offline connection tests over a memory-backed reader), `8a10f3b` (ADR 0007, amends 0006 decision 4). STATE_13 gate: PASS 333, FAIL 0, SKIP 17, and 20 offline connection tests pass without a server. The C side keeps one bounds copy, taken from the reader at construction. It is not a second source of truth.
+  - Reason: `ffebca3`, `f98b732`, `37279bf`, `8a10f3b` (ADR 0007).
 
 - **[G1]** Put the reader window policy behind a fetch seam (`RangeSource`, in-memory adapter, fetch-log tests).
   - Status: Pruned (already shipped)
-  - Reason: `src/rust/src/reader.rs` and the `RangeSource` seam exist. Commits `8e3c3ba`, `3a63a86`, `053d96f`, `3c50efb`, `6280ec0` and `0af47f8` cover it. The review's "zero tests" claim is stale.
+  - Reason: `src/rust/src/reader.rs` and the `RangeSource` seam exist.
 
-- **[G7]** 2026-10-22 candidate 1: whole-download reader module (arrow, raster, vector share one lifecycle).
+- **[G7]** Whole-download reader module (arrow, raster, vector share one lifecycle).
   - Status: Pruned (already shipped)
   - Reason: `e61cccb` added the internal whole-download module. Its remaining split is G5.
 
-- **[G8]** 2026-10-22 candidate 2: one validation module for handle, hash, size and range rules.
+- **[G8]** One validation module for handle, hash, size and range rules.
   - Status: Pruned (already shipped)
-  - Reason: `6b91cdd` added the validation module. The `>= 0` and `> 0` size drift is gone (`R/validate.R` has one size check). The duplicated 2 GiB cap went with `a25577e`, which removed the cap.
+  - Reason: `6b91cdd` added `R/validate.R`; `a25577e` removed the duplicated 2 GiB cap.
