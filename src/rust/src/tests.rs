@@ -58,26 +58,26 @@ fn insert_then_remove_then_acquire_none() {
 fn size_mismatch_message_names_both_sizes() {
     let raw = "Internal error: File size mismatch: expected 65537 bytes but downloaded 65536 bytes";
     assert_eq!(
-        crate::size_mismatch_message(65537, raw).as_deref(),
+        crate::transfer::size_mismatch_message(65537, raw).as_deref(),
         Some("downloaded size does not match file_size: expected 65537 bytes, got 65536 bytes")
     );
 }
 
 #[test]
 fn size_mismatch_message_ignores_other_errors() {
-    assert!(crate::size_mismatch_message(10, "Internal error: something else").is_none());
+    assert!(crate::transfer::size_mismatch_message(10, "Internal error: something else").is_none());
 }
 
 #[test]
 fn size_mismatch_message_unparseable_count_is_none() {
-    assert!(crate::size_mismatch_message(10, "File size mismatch: expected 10 bytes but downloaded many bytes").is_none());
+    assert!(crate::transfer::size_mismatch_message(10, "File size mismatch: expected 10 bytes but downloaded many bytes").is_none());
 }
 
 #[test]
 fn size_mismatch_message_maps_debug_panic_form() {
     let raw = "task 245 panicked with message \"assertion `left == right` failed\n  left: 65537\n right: 65536\"";
     assert_eq!(
-        crate::size_mismatch_message(65537, raw).as_deref(),
+        crate::transfer::size_mismatch_message(65537, raw).as_deref(),
         Some("downloaded size does not match file_size: expected 65537 bytes, got 65536 bytes")
     );
 }
@@ -86,7 +86,7 @@ fn size_mismatch_message_maps_debug_panic_form() {
 fn size_mismatch_message_debug_panic_swapped_operands() {
     let raw = "task 9 panicked with message \"assertion `left == right` failed\n  left: 65536\n right: 65537\"";
     assert_eq!(
-        crate::size_mismatch_message(65537, raw).as_deref(),
+        crate::transfer::size_mismatch_message(65537, raw).as_deref(),
         Some("downloaded size does not match file_size: expected 65537 bytes, got 65536 bytes")
     );
 }
@@ -94,13 +94,141 @@ fn size_mismatch_message_debug_panic_swapped_operands() {
 #[test]
 fn size_mismatch_message_debug_panic_neither_operand_is_expected_is_none() {
     let raw = "task 9 panicked with message \"assertion `left == right` failed\n  left: 65536\n right: 0\"";
-    assert!(crate::size_mismatch_message(65537, raw).is_none());
+    assert!(crate::transfer::size_mismatch_message(65537, raw).is_none());
 }
 
 #[test]
 fn size_mismatch_message_other_panic_is_none() {
     let raw = "task 9 panicked with message \"index out of bounds: the len is 3\"";
-    assert!(crate::size_mismatch_message(65537, raw).is_none());
+    assert!(crate::transfer::size_mismatch_message(65537, raw).is_none());
+}
+
+#[test]
+fn map_download_error_maps_mismatch_and_prefixes_other() {
+    let release = "Internal error: File size mismatch: expected 10 bytes but downloaded 8 bytes";
+    assert_eq!(
+        crate::transfer::map_download_error(10, "download error", release),
+        "downloaded size does not match file_size: expected 10 bytes, got 8 bytes"
+    );
+    let panic_form = "task 1 panicked with message \"assertion `left == right` failed\n  left: 8\n right: 10\"";
+    assert_eq!(
+        crate::transfer::map_download_error(10, "finish error", panic_form),
+        "downloaded size does not match file_size: expected 10 bytes, got 8 bytes"
+    );
+    assert_eq!(
+        crate::transfer::map_download_error(10, "download error", "network reset"),
+        "download error: network reset"
+    );
+}
+
+#[test]
+fn copy_chunks_fills_multiple_chunks_in_order() {
+    let mut chunks = vec![vec![1u8, 2], vec![3, 4, 5]].into_iter().map(Some);
+    let mut out = vec![0u8; 5];
+    crate::transfer::copy_chunks(
+        out.len(),
+        5,
+        "abc123",
+        || Ok(chunks.next().flatten()),
+        |offset, chunk| {
+            out[offset..offset + chunk.len()].copy_from_slice(chunk);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(out, vec![1, 2, 3, 4, 5]);
+}
+
+#[test]
+fn copy_chunks_zero_bytes_handles_empty_and_none_without_write() {
+    let mut writes = 0usize;
+    crate::transfer::copy_chunks(
+        0,
+        0,
+        "abc123",
+        || Ok(None),
+        |_, _| {
+            writes += 1;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(writes, 0);
+
+    let mut chunks = vec![vec![]].into_iter().map(Some);
+    crate::transfer::copy_chunks(
+        0,
+        0,
+        "abc123",
+        || Ok(chunks.next().flatten()),
+        |_, _| {
+            writes += 1;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(writes, 1);
+}
+
+#[test]
+fn copy_chunks_rejects_overflow_before_write() {
+    let mut chunks = vec![vec![1u8, 2], vec![3, 4]].into_iter().map(Some);
+    let mut writes = Vec::new();
+    let err = crate::transfer::copy_chunks(
+        3,
+        3,
+        "hash-over",
+        || Ok(chunks.next().flatten()),
+        |offset, chunk| {
+            writes.push((offset, chunk.len()));
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, "stream returned more than 3 bytes for hash hash-over");
+    assert_eq!(writes, vec![(0, 2)]);
+}
+
+#[test]
+fn copy_chunks_rejects_short_read() {
+    let mut chunks = vec![vec![1u8, 2]].into_iter().map(Some);
+    let mut out = vec![0u8; 4];
+    let err = crate::transfer::copy_chunks(
+        out.len(),
+        4,
+        "hash-short",
+        || Ok(chunks.next().flatten()),
+        |offset, chunk| {
+            out[offset..offset + chunk.len()].copy_from_slice(chunk);
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, "stream returned 2 bytes, expected 4 for hash hash-short");
+}
+
+#[test]
+fn copy_chunks_propagates_next_and_write_errors() {
+    let err = crate::transfer::copy_chunks(
+        4,
+        4,
+        "h",
+        || Err("stream read error: boom".to_string()),
+        |_, _| Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(err, "stream read error: boom");
+
+    let mut chunks = vec![vec![1u8]].into_iter().map(Some);
+    let err = crate::transfer::copy_chunks(
+        4,
+        4,
+        "h",
+        || Ok(chunks.next().flatten()),
+        |_, _| Err("could not write to the allocated raw vector".to_string()),
+    )
+    .unwrap_err();
+    assert_eq!(err, "could not write to the allocated raw vector");
 }
 
 #[test]

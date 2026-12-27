@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 mod reader;
 mod registry;
+mod transfer;
 #[cfg(test)]
 mod tests;
 use reader::{BytesSource, RangeSource, WindowedReader};
@@ -29,29 +30,10 @@ struct XetStreamSource {
 impl RangeSource for XetStreamSource {
     /// Downloads one contiguous range through a new stream on the shared group.
     fn fetch(&self, start: u64, end: u64) -> Result<Vec<u8>, String> {
-        let expected = end - start;
         if std::env::var("RXET_DEBUG").map(|v| v == "1").unwrap_or(false) {
             rprintln!("xet reader fetch {}..{}", start, end);
         }
-        let mut stream = self
-            .group
-            .download_stream_blocking(self.info.clone(), Some(start..end))
-            .map_err(|e| format!("download stream error: {}", e))?;
-        stream.start();
-
-        let mut buf = Vec::with_capacity(expected as usize);
-        while let Some(chunk) = stream
-            .blocking_next()
-            .map_err(|e| format!("stream read error: {}", e))?
-        {
-            buf.extend_from_slice(&chunk);
-            if buf.len() as u64 > expected {
-                return Err(format!(
-                    "stream returned more than {expected} bytes for range {start}..{end}"
-                ));
-            }
-        }
-        Ok(buf)
+        transfer::fetch_stream_range(&self.group, self.info.clone(), start, end)
     }
 
     fn finish(&self) -> Result<(), String> {
@@ -92,14 +74,12 @@ fn rxet_open_reader(handle: &str, file_hash: &str, file_size: f64) -> extendr_ap
         let size = whole_bytes("file_size", file_size)?;
         let client = acquire_client(handle)?;
 
-        let group = client
-            .session
-            .new_download_stream_group()
-            .map_err(|e| Error::Other(format!("download stream group error: {}", e)))?
-            .with_endpoint(&client.endpoint)
-            .with_token_info(&client.token, u64::MAX)
-            .build_blocking()
-            .map_err(|e| Error::Other(format!("build download stream group error: {}", e)))?;
+        let group = transfer::build_download_stream_group(
+            &client.session,
+            &client.endpoint,
+            &client.token,
+        )
+        .map_err(Error::Other)?;
 
         let source: Box<dyn RangeSource + Send + Sync> =
             Box::new(XetStreamSource { group, info: XetFileInfo::new(file_hash.to_string(), size) });
@@ -165,49 +145,6 @@ fn rxet_stream_connection(read_fun: Robj, close_fun: Robj, reader_handle: &str) 
 #[extendr]
 fn rxet_reader_is_open(reader_handle: &str) -> bool {
     matches!(READERS.acquire(reader_handle), Ok(Some(_)))
-}
-
-/// Allocates an R raw vector with room for exactly `len` bytes.
-/// Allocating first means an impossible request fails before any network call.
-fn allocate_raw(len: u64) -> extendr_api::Result<Robj> {
-    let len = usize::try_from(len).map_err(|_| {
-        Error::Other(format!("{len} bytes does not fit in memory on this platform"))
-    })?;
-    Ok(<Robj as Rinternals>::alloc_vector(
-        extendr_api::rtype_to_sxp(Rtype::Raw),
-        len,
-    ))
-}
-
-/// Fills a preallocated raw vector from a chunk source and requires exactly `len` bytes.
-/// Chunks are copied straight into the R vector, so the file is held once in memory.
-fn fill_raw<F>(out: &mut Robj, len: u64, file_hash: &str, mut next_chunk: F) -> extendr_api::Result<()>
-where
-    F: FnMut() -> extendr_api::Result<Option<Vec<u8>>>,
-{
-    let capacity = out.len();
-    let mut filled = 0usize;
-    while let Some(chunk) = next_chunk()? {
-        let end = filled
-            .checked_add(chunk.len())
-            .filter(|end| *end <= capacity)
-            .ok_or_else(|| {
-                Error::Other(format!(
-                    "stream returned more than {capacity} bytes for hash {file_hash}"
-                ))
-            })?;
-        out.as_raw_slice_mut()
-            .ok_or_else(|| Error::Other("could not write to the allocated raw vector".to_string()))?
-            [filled..end]
-            .copy_from_slice(&chunk);
-        filled = end;
-    }
-    if filled as u64 != len {
-        return Err(Error::Other(format!(
-            "stream returned {filled} bytes, expected {len} for hash {file_hash}"
-        )));
-    }
-    Ok(())
 }
 
 /// Wraps a closure in panic::catch_unwind and converts panics to readable R errors.
@@ -347,33 +284,17 @@ fn rxet_stream_raw(
         let size_bytes = whole_bytes("file_size", file_size)?;
 
         drop(acquire_client(handle)?);
-        let mut out = allocate_raw(size_bytes)?;
+        let mut out = transfer::allocate_raw(size_bytes)?;
         let client = acquire_client(handle)?;
 
-        let info = XetFileInfo::new(file_hash.to_string(), size_bytes);
+        let group = transfer::build_download_stream_group(
+            &client.session,
+            &client.endpoint,
+            &client.token,
+        )
+        .map_err(Error::Other)?;
 
-        // Use download stream group to fetch entire file in chunks
-        let group = client
-            .session
-            .new_download_stream_group()
-            .map_err(|e| Error::Other(format!("download stream group error: {}", e)))?
-            .with_endpoint(&client.endpoint)
-            .with_token_info(&client.token, u64::MAX)
-            .build_blocking()
-            .map_err(|e| Error::Other(format!("build download stream group error: {}", e)))?;
-
-        let mut stream = group
-            .download_stream_blocking(info, None)  // None = full file, not a byte range
-            .map_err(|e| Error::Other(format!("download stream error: {}", e)))?;
-
-        stream.start();
-
-        fill_raw(&mut out, size_bytes, file_hash, || {
-            stream
-                .blocking_next()
-                .map(|chunk| chunk.map(|bytes| bytes.to_vec()))
-                .map_err(|e| Error::Other(format!("stream read error: {}", e)))
-        })?;
+        transfer::stream_to_raw(&group, file_hash, size_bytes, None, &mut out)?;
 
         Ok(out)
     }))
@@ -412,69 +333,20 @@ fn rxet_stream_range(
         })?;
 
         drop(acquire_client(handle)?);
-        let mut out = allocate_raw(size)?;
+        let mut out = transfer::allocate_raw(size)?;
         let client = acquire_client(handle)?;
 
-        // Use xet-core's download stream API with byte range
-        let info = XetFileInfo::new(file_hash.to_string(), total);
-        let range = start..end;
+        let group = transfer::build_download_stream_group(
+            &client.session,
+            &client.endpoint,
+            &client.token,
+        )
+        .map_err(Error::Other)?;
 
-        let group = client
-            .session
-            .new_download_stream_group()
-            .map_err(|e| Error::Other(format!("download stream group error: {}", e)))?
-            .with_endpoint(&client.endpoint)
-            .with_token_info(&client.token, u64::MAX)
-            .build_blocking()
-            .map_err(|e| Error::Other(format!("build download stream group error: {}", e)))?;
-
-        let mut stream = group
-            .download_stream_blocking(info, Some(range))
-            .map_err(|e| Error::Other(format!("download stream error: {}", e)))?;
-
-        stream.start();
-
-        fill_raw(&mut out, size, file_hash, || {
-            stream
-                .blocking_next()
-                .map(|chunk| chunk.map(|bytes| bytes.to_vec()))
-                .map_err(|e| Error::Other(format!("stream read error: {}", e)))
-        })?;
+        transfer::stream_to_raw(&group, file_hash, total, Some(start..end), &mut out)?;
 
         Ok(out)
     }))
-}
-
-/// Parses the unsigned integer that follows `label` in `text`.
-fn number_after(text: &str, label: &str) -> Option<u64> {
-    text.split(label).nth(1)?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
-}
-
-/// Maps an hf-xet size-mismatch error to a plain message naming both sizes.
-/// Returns None for any other error text, or when the downloaded count cannot be parsed.
-fn size_mismatch_message(expected: u64, err_text: &str) -> Option<String> {
-    let actual: u64 = if err_text.contains("File size mismatch") {
-        err_text.split("downloaded ").nth(1)?.split_whitespace().next()?.parse().ok()?
-    } else if err_text.contains("panicked with message")
-        && err_text.contains("assertion `left == right` failed")
-    {
-        // Debug-build panic form (xet-data progress_types.rs:521). Only `expected` is trusted;
-        // whichever operand equals it, the other is the downloaded count.
-        let left = number_after(err_text, "left: ")?;
-        let right = number_after(err_text, "right: ")?;
-        if left == expected {
-            right
-        } else if right == expected {
-            left
-        } else {
-            return None;
-        }
-    } else {
-        return None;
-    };
-    Some(format!(
-        "downloaded size does not match file_size: expected {expected} bytes, got {actual} bytes"
-    ))
 }
 
 /// Download a file from Xet storage to a local path
@@ -490,40 +362,17 @@ fn rxet_download_file(
         let size = whole_bytes("file_size", file_size)?;
 
         let client = acquire_client(handle)?;
-
-        let info = XetFileInfo::new(hash.to_string(), size);
         let dest = std::path::PathBuf::from(dest_path);
 
-        let group = client
-            .session
-            .new_file_download_group()
-            .map_err(|e| Error::Other(format!("download group error: {}", e)))?
-            .with_endpoint(&client.endpoint)
-            .with_token_info(&client.token, u64::MAX)
-            .build_blocking()
-            .map_err(|e| Error::Other(format!("build download group error: {}", e)))?;
-
-        group
-            .download_file_to_path_blocking(info, dest)
-            .map_err(|e| {
-                let text = e.to_string();
-                match size_mismatch_message(size, &text) {
-                    Some(msg) => Error::Other(msg),
-                    None => Error::Other(format!("download error: {}", text)),
-                }
-            })?;
-
-        group
-            .finish_blocking()
-            .map_err(|e| {
-                let text = e.to_string();
-                match size_mismatch_message(size, &text) {
-                    Some(msg) => Error::Other(msg),
-                    None => Error::Other(format!("finish error: {}", text)),
-                }
-            })?;
-
-        Ok(())
+        transfer::download_file_to_path(
+            &client.session,
+            &client.endpoint,
+            &client.token,
+            hash,
+            size,
+            dest,
+        )
+        .map_err(Error::Other)
     }))
 }
 
