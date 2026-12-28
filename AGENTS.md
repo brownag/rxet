@@ -163,6 +163,9 @@ export RXET_LOCAL_CAS_SERVER="$(command -v local_cas_server)"
 
 Without `RXET_LOCAL_CAS_SERVER` (and no `local_cas_server` on `PATH`), these tests skip. Uploads are tested only against this local server.
 
+The native concurrent upload-close test also uses this server. Run it with
+`RXET_LOCAL_CAS_SERVER=/path/to/local_cas_server cargo test --locked` from `src/rust`.
+
 **Live tests** (on demand only, never in public CI):
 
 - Gate: `RXET_LIVE_TESTS=1` and `HF_TOKEN` set in the environment. The token needs fine-grained read access to the dataset `brownag/rxet-test-data`.

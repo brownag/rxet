@@ -1,6 +1,7 @@
 use extendr_api::prelude::*;
 use xet::xet_session::{
     Sha256Policy, XetConfig, XetDownloadStreamGroup, XetFileInfo, XetSession, XetSessionBuilder,
+    XetUploadCommit,
 };
 use std::sync::Arc;
 use std::panic;
@@ -383,6 +384,25 @@ fn rxet_download_file(
     }))
 }
 
+fn build_upload_commit(client: &XetClient) -> extendr_api::Result<XetUploadCommit> {
+    client
+        .session
+        .new_upload_commit()
+        .map_err(|e| {
+            Error::Other(transfer::format_session_error(
+                &e, "upload commit error", &client.token, None,
+            ))
+        })?
+        .with_endpoint(&client.endpoint)
+        .with_token_info(&client.token, u64::MAX)
+        .build_blocking()
+        .map_err(|e| {
+            Error::Other(transfer::format_session_error(
+                &e, "build upload commit error", &client.token, None,
+            ))
+        })
+}
+
 /// Upload a local file to Xet storage
 /// @noRd
 #[extendr]
@@ -392,28 +412,7 @@ fn rxet_upload_file(handle: &str, src_path: &str) -> extendr_api::Result<Robj> {
 
         let src = std::path::PathBuf::from(src_path);
 
-        let commit = client
-            .session
-            .new_upload_commit()
-            .map_err(|e| {
-                Error::Other(transfer::format_session_error(
-                    &e,
-                    "upload commit error",
-                    &client.token,
-                    None,
-                ))
-            })?
-            .with_endpoint(&client.endpoint)
-            .with_token_info(&client.token, u64::MAX)
-            .build_blocking()
-            .map_err(|e| {
-                Error::Other(transfer::format_session_error(
-                    &e,
-                    "build upload commit error",
-                    &client.token,
-                    None,
-                ))
-            })?;
+        let commit = build_upload_commit(&client)?;
 
         let _upload = commit
             .upload_from_path_blocking(src, Sha256Policy::Skip)

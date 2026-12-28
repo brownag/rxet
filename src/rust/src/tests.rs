@@ -6,6 +6,101 @@ use std::thread;
 use std::time::Duration;
 
 #[test]
+fn active_upload_survives_concurrent_client_close() {
+    use crate::{
+        acquire_client, build_upload_commit, rxet_close_client, XetClient, CLIENTS,
+    };
+    use std::net::{TcpListener, TcpStream};
+    use std::process::{Child, Command, Stdio};
+    use std::time::Instant;
+    use xet::xet_session::{Sha256Policy, XetSessionBuilder};
+
+    let Some(binary) = std::env::var_os("RXET_LOCAL_CAS_SERVER") else {
+        eprintln!("Skipping upload lifecycle integration: RXET_LOCAL_CAS_SERVER is unset");
+        return;
+    };
+
+    struct Server(Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let mut server = Server(
+        Command::new(binary)
+            .args(["--in-memory", "--host", "127.0.0.1", "--port"])
+            .arg(addr.port().to_string())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while TcpStream::connect(addr).is_err() {
+        assert!(server.0.try_wait().unwrap().is_none(), "local CAS exited");
+        assert!(Instant::now() < deadline, "local CAS did not start");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let id = uuid::Uuid::new_v4();
+    let handle = id.to_string();
+    CLIENTS
+        .insert(
+            handle.clone(),
+            XetClient {
+                session: XetSessionBuilder::new().build().unwrap(),
+                endpoint: format!("http://{addr}"),
+                token: "local-test-token".to_string(),
+            },
+        )
+        .unwrap();
+    let client = acquire_client(&handle).unwrap();
+    let commit = build_upload_commit(&client).unwrap();
+    let upload = commit
+        .upload_stream_blocking(Some("close-during-upload".to_string()), Sha256Policy::Skip)
+        .unwrap();
+
+    // Feed enough distinct data to upload a xorb without finishing the stream.
+    let mut state = id.as_u128() as u32 | 1;
+    let mut written = 0;
+    for _ in 0..80 {
+        let block: Vec<u8> = (0..1024 * 1024)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        written += block.len() as u64;
+        upload.write_blocking(block).unwrap();
+        if commit.progress().total_transfer_bytes_completed > 0 {
+            break;
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while commit.progress().total_transfer_bytes_completed == 0 {
+        assert!(Instant::now() < deadline, "upload never transferred a xorb");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(upload.try_finish().is_none());
+
+    let closing_handle = handle.clone();
+    assert!(thread::spawn(move || rxet_close_client(&closing_handle).is_ok())
+        .join()
+        .unwrap());
+    assert!(acquire_client(&handle).is_err());
+    upload.write_blocking(vec![42]).unwrap();
+    let metadata = upload.finish_blocking().unwrap();
+    assert_eq!(metadata.xet_info.file_size, Some(written + 1));
+    assert_eq!(commit.commit_blocking().unwrap().uploads.len(), 1);
+}
+
+#[test]
 fn acquire_returns_clone_and_releases_lock() {
     let reg: Arc<Registry<u32>> = Arc::new(Registry::new());
     reg.insert("k".to_string(), 7).unwrap();
