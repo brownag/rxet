@@ -72,7 +72,7 @@ jobs:
       - name: Run Rust tests with local CAS
         if: runner.os == 'Linux'
         working-directory: src/rust
-        run: cargo test --locked
+        run: R CMD cargo test --locked
 
       - name: Check package
         shell: bash
