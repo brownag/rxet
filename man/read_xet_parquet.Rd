@@ -72,5 +72,5 @@ df <- read_xet_parquet(
 
 }
 \seealso{
-\code{\link[=xet_open_connection]{xet_open_connection()}}, \code{arrow::read_parquet()} for Arrow options
+\code{\link[=xet_open_stream_connection]{xet_open_stream_connection()}}, \code{arrow::read_parquet()} for Arrow options
 }

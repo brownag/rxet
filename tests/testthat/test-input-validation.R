@@ -138,34 +138,6 @@ describe("xet_stream_range", {
   })
 })
 
-describe("xet_open_connection", {
-  it("rejects empty handle", {
-    expect_error(xet_open_connection("", "abc", 1024), "handle")
-  })
-
-  it("rejects negative file_size", {
-    expect_error(xet_open_connection("handle", "abc", -1), "file_size")
-  })
-
-  it("rejects empty hash", {
-    expect_error(xet_open_connection("handle", "", 1024), "file_hash")
-  })
-
-  it("rejects non-finite and fractional file_size", {
-    expect_error(xet_open_connection("handle", "abc", Inf), "file_size")
-    expect_error(xet_open_connection("handle", "abc", NaN), "file_size")
-    expect_error(xet_open_connection("handle", "abc", 1.5), "file_size")
-  })
-
-  it("returns valid R connection object", {
-    skip_if_not(is_compiled(), "Rust extension not available")
-    # Parameter validation - xet_open_connection should reject invalid parameters
-    expect_error(xet_open_connection("", "hash", 1024), "handle")
-    expect_error(xet_open_connection("client", "", 1024), "file_hash")
-    expect_error(xet_open_connection("client", "hash", -1), "file_size")
-  })
-})
-
 describe("xet_upload_file", {
   it("rejects empty handle", {
     # Create a temp file for testing

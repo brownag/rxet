@@ -153,14 +153,13 @@ Environment variables hf-xet reads when the argument is `NULL`:
 | `xet_upload_file(handle, src_path)`                                    | Upload a file, return hash and size    |
 | `xet_stream_raw(handle, file_hash, file_size)`                         | Whole file as `raw()`                  |
 | `xet_stream_range(handle, file_hash, file_size, start_byte, end_byte)` | Byte range as `raw()`                  |
-| `xet_open_connection(handle, file_hash, file_size)`                    | Whole file as an in-memory connection  |
 | `xet_open_stream_connection(handle, file_hash, file_size)`             | Seekable connection over Xet ranges    |
 | `read_xet_parquet(handle, file_hash, file_size, ...)`                  | Read Parquet with arrow                |
 | `read_xet_raster(handle, file_hash, file_size, dest_path = NULL)`      | Read a raster with terra               |
 | `read_xet_vector(handle, file_hash, file_size, ext = NULL, ...)`       | Read a vector file with sf             |
 
 `xet_client_new()` and `xet_client_close()` are Supported. The other
-nine are Experimental; see the support status section.
+eight are Experimental; see the support status section.
 
 ## Architecture
 
@@ -175,9 +174,8 @@ maps each handle to its client behind a mutex, and reports a poisoned
 lock as an error rather than as an unknown handle. Panics are caught
 with `std::panic::catch_unwind()`.
 
-Memory: `xet_stream_raw()`, `xet_stream_range()`, and
-`xet_open_connection()` hold the bytes in one R vector.
-`xet_download_file()` writes straight to disk, and `read_xet_raster()`
+Memory: `xet_stream_raw()` and `xet_stream_range()` hold the bytes in
+one R vector. `xet_download_file()` writes straight to disk, and `read_xet_raster()`
 and `read_xet_vector()` use it, so their bytes never enter R memory.
 `xet_open_stream_connection()` holds only its readahead windows.
 
@@ -223,7 +221,7 @@ CI. Public CI runs the local-server suite.
 |-------------------------------------------------------------|-------------------------------|
 | `xet_client_new`, `xet_client_close`                        | Supported                     |
 | `xet_download_file`, `xet_upload_file`                      | Experimental                  |
-| `xet_stream_raw`, `xet_stream_range`, `xet_open_connection` | Experimental                  |
+| `xet_stream_raw`, `xet_stream_range`                        | Experimental                  |
 | `xet_open_stream_connection`                                | Experimental (needs R >= 4.3) |
 | `read_xet_parquet`, `read_xet_raster`, `read_xet_vector`    | Experimental                  |
 
@@ -235,6 +233,9 @@ intent to change the API.
 See [NEWS.md](NEWS.md) for release notes.
 
 ## Contributing
+
+Before pushing Rust changes, run `cargo clippy --locked --all-targets -- -D warnings`
+from `src/rust`.
 
 Fork, branch, add tests under `tests/testthat/`, make sure
 `devtools::check()` passes, then open a pull request.

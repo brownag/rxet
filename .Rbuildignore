@@ -1,6 +1,7 @@
 ^\.development$
 ^\.github$
 ^\.claude$
+^\.agents$
 ^\.git$
 ^\.gitignore$
 ^\.Rproj\.user$
@@ -8,6 +9,7 @@
 ^\.cursor$
 ^\.DS_Store$
 ^\.env$
+^venv$
 ^AGENTS\.md$
 ^TODO\.md$
 ^docs$

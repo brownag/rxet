@@ -1,5 +1,9 @@
 # rxet 0.4.0
 
+- **Breaking change:** `xet_open_connection()` is removed (ADR 0009), leaving 10
+  exported functions. Use `xet_open_stream_connection()` for lazy ranged
+  reads, or `rawConnection(xet_stream_raw(handle, file_hash, file_size), open = "r")`
+  for whole-file in-memory buffering.
 - The package now requires R >= 4.3.0 (`Depends`), because the streaming
   connection uses `R_new_custom_connection()`. The R-side version guard and the
   pre-4.3 C stub are removed.

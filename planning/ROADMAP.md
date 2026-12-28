@@ -3,8 +3,10 @@
 Open work only. Shipped behaviour is recorded in [`NEWS.md`](../NEWS.md) and in
 the decisions under [`docs/decisions/`](../docs/decisions/).
 
-Current release: v0.3.0. The package exposes 10 functions, all whole-file or
-byte-range reads through a single blocking client per handle.
+Current release: v0.4.0. The package exposes 10 exported functions through a
+single blocking client per handle: whole-file and byte-range transfers, upload,
+optional format readers, and lazy seekable range streaming via
+`xet_open_stream_connection()` (sole connection constructor, ADR 0009).
 
 ## Reliability
 

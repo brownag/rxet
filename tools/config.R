@@ -93,6 +93,50 @@ if (Sys.info()[["sysname"]] == "Darwin" &&
 # read in the Makevars.in file checking
 is_windows <- .Platform[["OS.type"]] == "windows"
 
+.lld_flags <- ""
+.cargo_linker_env <- ""
+if (is_windows && numeric_version(current_rust_version) >= "1.101.0") {
+  r <- shQuote(file.path(R.home("bin"), "R.exe"))
+  cc <- system(paste(r, "CMD config CC"), intern = TRUE)
+  linker <- suppressWarnings(system(paste(cc, "-Wl,--version"), intern = TRUE))
+  ld <- grep("^GNU ld ", linker, value = TRUE)
+  ld_version <- if (length(ld)) extract_semver(ld[1]) else NA_character_
+
+  # GNU ld before 2.44 mislinks the native TLS used by Rust 1.101 on Windows GNU.
+  if (is.na(ld_version)) {
+    message("Could not identify GNU ld; Rust 1.101+ needs GNU ld 2.44 or LLD on Windows GNU.")
+  } else if (numeric_version(ld_version) < "2.44") {
+    rust_info <- system2("rustc", "-vV", stdout = TRUE)
+    rust_host <- sub("^host: ", "", grep("^host: ", rust_info, value = TRUE))
+    sysroot <- system2("rustc", c("--print", "sysroot"), stdout = TRUE)
+    rust_bin <- file.path(sysroot, "lib", "rustlib", rust_host, "bin")
+    lld_dir <- file.path(rust_bin, "gcc-ld")
+    gcc <- file.path(rust_bin, "self-contained", "x86_64-w64-mingw32-gcc.exe")
+    gnu_host <- identical(rust_host, "x86_64-pc-windows-gnu")
+    if (!file.exists(file.path(lld_dir, "ld.lld.exe")) || (gnu_host && !file.exists(gcc))) {
+      stop("Rust 1.101+ needs GNU ld 2.44 or Rust's bundled linkers; check ", rust_bin, ".")
+    }
+
+    quote_make_path <- function(path) {
+      path <- normalizePath(path, winslash = "/", mustWork = TRUE)
+      path <- gsub("`", "\\`", path, fixed = TRUE)
+      path <- gsub("$", "\\$$", path, fixed = TRUE)
+      paste0('"', path, '"')
+    }
+    lld_arg <- quote_make_path(lld_dir)
+    lld_arg <- gsub("#", "\\#", lld_arg, fixed = TRUE)
+    .lld_flags <- paste0("-fuse-ld=lld -B", lld_arg)
+    if (gnu_host) {
+      # The GNU-host compiler also loads native code from Cargo proc macros.
+      .cargo_linker_env <- paste0(
+        "export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=",
+        quote_make_path(gcc), " && "
+      )
+    }
+    message("Using Rust's bundled LLD with GNU ld ", ld_version, ".")
+  }
+}
+
 # if windows we replace in the Makevars.win.in
 mv_fp <- ifelse(
   is_windows,
@@ -134,7 +178,9 @@ new_txt <- gsub("@CRAN_FLAGS@", .cran_flags, mv_txt) |>
   gsub("@LIBDIR@", .libdir, x = _) |>
   gsub("@TARGET@", .target, x = _) |>
   gsub("@PANIC_EXPORTS@", .panic_exports, x = _) |>
-  gsub("@MACOSX_TARGET@", .macos_target, x = _)
+  gsub("@MACOSX_TARGET@", .macos_target, x = _) |>
+  gsub("@LLD_FLAGS@", .lld_flags, x = _, fixed = TRUE) |>
+  gsub("@CARGO_LINKER_ENV@", .cargo_linker_env, x = _, fixed = TRUE)
 
 message("Writing `", mv_ofp, "`.")
 con <- file(mv_ofp, open = "wb")

@@ -23,7 +23,7 @@ fit in available RAM.
 }
 \details{
 The file bytes are returned as a \code{raw()} vector, with the whole file buffered
-in memory. This vector can be passed to \code{\link[=xet_open_connection]{xet_open_connection()}}
+in memory. This vector can be wrapped with \code{\link[=rawConnection]{rawConnection()}}
 to create an R connection, or used directly with downstream functions
 like \code{arrow::read_parquet()} via a temporary file.
 

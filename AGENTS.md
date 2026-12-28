@@ -24,6 +24,8 @@ R --quiet --no-save -e "
 cd src/rust && cargo check
 ```
 
+Follow the [Contributing checks](README.md#contributing) before pushing Rust changes.
+
 ---
 
 ## Architecture
@@ -161,6 +163,9 @@ export RXET_LOCAL_CAS_SERVER="$(command -v local_cas_server)"
 
 Without `RXET_LOCAL_CAS_SERVER` (and no `local_cas_server` on `PATH`), these tests skip. Uploads are tested only against this local server.
 
+The native concurrent upload-close test also uses this server. Run it with
+`RXET_LOCAL_CAS_SERVER=/path/to/local_cas_server R CMD cargo test --locked` from `src/rust`.
+
 **Live tests** (on demand only, never in public CI):
 
 - Gate: `RXET_LIVE_TESTS=1` and `HF_TOKEN` set in the environment. The token needs fine-grained read access to the dataset `brownag/rxet-test-data`.
@@ -200,11 +205,10 @@ rxet/
 │   ├── upload.R                # xet_upload_file
 │   ├── stream.R                # xet_stream_raw, xet_stream_range
 │   ├── stream_connection.R     # xet_open_stream_connection
-│   ├── connection.R            # xet_open_connection
 │   ├── arrow.R                 # read_xet_parquet
 │   ├── spatial.R               # read_xet_raster, read_xet_vector
 │   ├── validate.R              # internal request validation (handle, hash, size, range)
-│   ├── whole_download.R        # internal shared lifecycle for the three whole-download readers
+│   ├── whole_download.R        # shared helpers for whole downloads and stream reads
 │   ├── extendr-wrappers.R      # rextendr-generated `rxet_*` bindings; do not edit
 │   └── rxet-package.R          # Package metadata
 ├── src/

@@ -46,7 +46,11 @@ repeat {
                    nchar(json, type = "bytes"))
     writeBin(c(charToRaw(hdr), charToRaw(json)), con)
   } else if (grepl("^GET /xorb/", req) && term_status != 200L) {
-    writeBin(charToRaw(sprintf("HTTP/1.1 %d Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", term_status)), con)
+    reason <- if (term_status == 401L) "Unauthorized"
+      else if (term_status == 429L) "Too Many Requests"
+      else if (term_status == 503L) "Service Unavailable"
+      else "Error"
+    writeBin(charToRaw(sprintf("HTTP/1.1 %d %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", term_status, reason)), con)
     cat("status", term_status, "\n", file = paste0(ready, ".req"), append = TRUE)
   } else if (grepl("^GET /xorb/", req)) {
     hdr <- sprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", n)
@@ -102,14 +106,14 @@ start_token_cas <- function(term_status = 401L, lifetime = 120) {
 
 # Run call_fn(client) against a 401 term server with a private HF_HOME and the
 # canary token. Returns the error or value, elapsed seconds, and request log.
-run_token_case <- function(call_fn) {
+run_token_case <- function(call_fn, term_status = 401L) {
   old_hf_home <- Sys.getenv("HF_HOME", unset = NA)
   Sys.setenv(HF_HOME = tempfile("hf_home_"))
   on.exit({
     if (is.na(old_hf_home)) Sys.unsetenv("HF_HOME") else Sys.setenv(HF_HOME = old_hf_home)
   }, add = TRUE)
 
-  h <- start_token_cas(term_status = 401L)
+  h <- start_token_cas(term_status = term_status)
   on.exit(stop_fault_cas(h), add = TRUE)
   client <- make_fault_client(h$endpoint, TOKEN_CANARY)
   on.exit(xet_client_close(client), add = TRUE)
@@ -136,8 +140,11 @@ test_that("term fetch 401: xet_download_file errors, no dest, no .part, no token
 
   expect_s3_class(out$res, "error")
   msg <- conditionMessage(out$res)
-  expect_match(msg, "401")
+  expect_match(msg, "HTTP 401")
+  expect_match(msg, "not retryable")
   expect_false(grepl(TOKEN_CANARY, msg, fixed = TRUE))
+  expect_false(grepl(dest, msg, fixed = TRUE))
+  expect_false(grepl(dir, msg, fixed = TRUE))
   expect_lt(out$elapsed, 60)
   expect_true(any(grepl("^GET /xorb/", out$reqs)))
   expect_true(any(grepl("^status 401", out$reqs)))
@@ -159,9 +166,41 @@ test_that("term fetch 401: xet_stream_raw errors and returns no value", {
   # report "Data sender was dropped" before the failed fetch's 401 reaches the caller. Either
   # message is accepted; the 401 request in the log below is still required.
   expect_match(msg, "401|Data sender was dropped before sending data")
+  if (grepl("401", msg, fixed = TRUE)) {
+    expect_match(msg, "HTTP 401")
+    expect_match(msg, "not retryable")
+  }
   expect_false(grepl(TOKEN_CANARY, msg, fixed = TRUE))
   expect_lt(out$elapsed, 60)
   expect_true(any(grepl("^GET /xorb/", out$reqs)))
   expect_true(any(grepl("^status 401", out$reqs)))
   expect_equal(sum(grepl("^GET /xorb/", out$reqs)), 1)
+})
+
+test_that("term fetch 429: xet_download_file surfaces HTTP 429 and retry hint without token", {
+  skip_if_not(is_compiled(), "Rust extension not available")
+  skip_if_not_installed("processx")
+
+  dir <- tempfile("rxet-429-")
+  dir.create(dir)
+  on.exit(unlink(dir, recursive = TRUE), add = TRUE)
+  dest <- file.path(dir, "out.bin")
+
+  out <- run_token_case(function(client) {
+    xet_download_file(client, FAULT_HASH, FAULT_TERM_LEN, dest)
+    NULL
+  }, term_status = 429L)
+
+  expect_s3_class(out$res, "error")
+  msg <- conditionMessage(out$res)
+  expect_match(msg, "HTTP 429")
+  expect_match(msg, "retryable")
+  expect_false(grepl(TOKEN_CANARY, msg, fixed = TRUE))
+  expect_false(grepl(dest, msg, fixed = TRUE))
+  expect_false(grepl(dir, msg, fixed = TRUE))
+  expect_lt(out$elapsed, 60)
+  expect_true(any(grepl("^GET /xorb/", out$reqs)))
+  expect_true(any(grepl("^status 429", out$reqs)))
+  expect_false(file.exists(dest))
+  expect_length(list.files(dir, all.files = TRUE, pattern = "\\.part$"), 0)
 })

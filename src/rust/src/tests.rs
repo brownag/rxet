@@ -6,6 +6,101 @@ use std::thread;
 use std::time::Duration;
 
 #[test]
+fn active_upload_survives_concurrent_client_close() {
+    use crate::{
+        acquire_client, build_upload_commit, rxet_close_client, XetClient, CLIENTS,
+    };
+    use std::net::{TcpListener, TcpStream};
+    use std::process::{Child, Command, Stdio};
+    use std::time::Instant;
+    use xet::xet_session::{Sha256Policy, XetSessionBuilder};
+
+    let Some(binary) = std::env::var_os("RXET_LOCAL_CAS_SERVER") else {
+        eprintln!("Skipping upload lifecycle integration: RXET_LOCAL_CAS_SERVER is unset");
+        return;
+    };
+
+    struct Server(Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let mut server = Server(
+        Command::new(binary)
+            .args(["--in-memory", "--host", "127.0.0.1", "--port"])
+            .arg(addr.port().to_string())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while TcpStream::connect(addr).is_err() {
+        assert!(server.0.try_wait().unwrap().is_none(), "local CAS exited");
+        assert!(Instant::now() < deadline, "local CAS did not start");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let id = uuid::Uuid::new_v4();
+    let handle = id.to_string();
+    CLIENTS
+        .insert(
+            handle.clone(),
+            XetClient {
+                session: XetSessionBuilder::new().build().unwrap(),
+                endpoint: format!("http://{addr}"),
+                token: "local-test-token".to_string(),
+            },
+        )
+        .unwrap();
+    let client = acquire_client(&handle).unwrap();
+    let commit = build_upload_commit(&client).unwrap();
+    let upload = commit
+        .upload_stream_blocking(Some("close-during-upload".to_string()), Sha256Policy::Skip)
+        .unwrap();
+
+    // Feed enough distinct data to upload a xorb without finishing the stream.
+    let mut state = id.as_u128() as u32 | 1;
+    let mut written = 0;
+    for _ in 0..80 {
+        let block: Vec<u8> = (0..1024 * 1024)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        written += block.len() as u64;
+        upload.write_blocking(block).unwrap();
+        if commit.progress().total_transfer_bytes_completed > 0 {
+            break;
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while commit.progress().total_transfer_bytes_completed == 0 {
+        assert!(Instant::now() < deadline, "upload never transferred a xorb");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(upload.try_finish().is_none());
+
+    let closing_handle = handle.clone();
+    assert!(thread::spawn(move || rxet_close_client(&closing_handle).is_ok())
+        .join()
+        .unwrap());
+    assert!(acquire_client(&handle).is_err());
+    upload.write_blocking(vec![42]).unwrap();
+    let metadata = upload.finish_blocking().unwrap();
+    assert_eq!(metadata.xet_info.file_size, Some(written + 1));
+    assert_eq!(commit.commit_blocking().unwrap().uploads.len(), 1);
+}
+
+#[test]
 fn acquire_returns_clone_and_releases_lock() {
     let reg: Arc<Registry<u32>> = Arc::new(Registry::new());
     reg.insert("k".to_string(), 7).unwrap();
@@ -58,26 +153,26 @@ fn insert_then_remove_then_acquire_none() {
 fn size_mismatch_message_names_both_sizes() {
     let raw = "Internal error: File size mismatch: expected 65537 bytes but downloaded 65536 bytes";
     assert_eq!(
-        crate::size_mismatch_message(65537, raw).as_deref(),
+        crate::transfer::size_mismatch_message(65537, raw).as_deref(),
         Some("downloaded size does not match file_size: expected 65537 bytes, got 65536 bytes")
     );
 }
 
 #[test]
 fn size_mismatch_message_ignores_other_errors() {
-    assert!(crate::size_mismatch_message(10, "Internal error: something else").is_none());
+    assert!(crate::transfer::size_mismatch_message(10, "Internal error: something else").is_none());
 }
 
 #[test]
 fn size_mismatch_message_unparseable_count_is_none() {
-    assert!(crate::size_mismatch_message(10, "File size mismatch: expected 10 bytes but downloaded many bytes").is_none());
+    assert!(crate::transfer::size_mismatch_message(10, "File size mismatch: expected 10 bytes but downloaded many bytes").is_none());
 }
 
 #[test]
 fn size_mismatch_message_maps_debug_panic_form() {
     let raw = "task 245 panicked with message \"assertion `left == right` failed\n  left: 65537\n right: 65536\"";
     assert_eq!(
-        crate::size_mismatch_message(65537, raw).as_deref(),
+        crate::transfer::size_mismatch_message(65537, raw).as_deref(),
         Some("downloaded size does not match file_size: expected 65537 bytes, got 65536 bytes")
     );
 }
@@ -86,7 +181,7 @@ fn size_mismatch_message_maps_debug_panic_form() {
 fn size_mismatch_message_debug_panic_swapped_operands() {
     let raw = "task 9 panicked with message \"assertion `left == right` failed\n  left: 65536\n right: 65537\"";
     assert_eq!(
-        crate::size_mismatch_message(65537, raw).as_deref(),
+        crate::transfer::size_mismatch_message(65537, raw).as_deref(),
         Some("downloaded size does not match file_size: expected 65537 bytes, got 65536 bytes")
     );
 }
@@ -94,13 +189,123 @@ fn size_mismatch_message_debug_panic_swapped_operands() {
 #[test]
 fn size_mismatch_message_debug_panic_neither_operand_is_expected_is_none() {
     let raw = "task 9 panicked with message \"assertion `left == right` failed\n  left: 65536\n right: 0\"";
-    assert!(crate::size_mismatch_message(65537, raw).is_none());
+    assert!(crate::transfer::size_mismatch_message(65537, raw).is_none());
 }
 
 #[test]
 fn size_mismatch_message_other_panic_is_none() {
     let raw = "task 9 panicked with message \"index out of bounds: the len is 3\"";
-    assert!(crate::size_mismatch_message(65537, raw).is_none());
+    assert!(crate::transfer::size_mismatch_message(65537, raw).is_none());
+}
+
+#[test]
+fn copy_chunks_fills_multiple_chunks_in_order() {
+    let mut chunks = vec![vec![1u8, 2], vec![3, 4, 5]].into_iter().map(Some);
+    let mut out = vec![0u8; 5];
+    crate::transfer::copy_chunks(
+        out.len(),
+        5,
+        "abc123",
+        || Ok(chunks.next().flatten()),
+        |offset, chunk| {
+            out[offset..offset + chunk.len()].copy_from_slice(chunk);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(out, vec![1, 2, 3, 4, 5]);
+}
+
+#[test]
+fn copy_chunks_zero_bytes_handles_empty_and_none_without_write() {
+    let mut writes = 0usize;
+    crate::transfer::copy_chunks(
+        0,
+        0,
+        "abc123",
+        || Ok(None),
+        |_, _| {
+            writes += 1;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(writes, 0);
+
+    let mut chunks = vec![vec![]].into_iter().map(Some);
+    crate::transfer::copy_chunks(
+        0,
+        0,
+        "abc123",
+        || Ok(chunks.next().flatten()),
+        |_, _| {
+            writes += 1;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(writes, 1);
+}
+
+#[test]
+fn copy_chunks_rejects_overflow_before_write() {
+    let mut chunks = vec![vec![1u8, 2], vec![3, 4]].into_iter().map(Some);
+    let mut writes = Vec::new();
+    let err = crate::transfer::copy_chunks(
+        3,
+        3,
+        "hash-over",
+        || Ok(chunks.next().flatten()),
+        |offset, chunk| {
+            writes.push((offset, chunk.len()));
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, "stream returned more than 3 bytes for hash hash-over");
+    assert_eq!(writes, vec![(0, 2)]);
+}
+
+#[test]
+fn copy_chunks_rejects_short_read() {
+    let mut chunks = vec![vec![1u8, 2]].into_iter().map(Some);
+    let mut out = [0u8; 4];
+    let err = crate::transfer::copy_chunks(
+        out.len(),
+        4,
+        "hash-short",
+        || Ok(chunks.next().flatten()),
+        |offset, chunk| {
+            out[offset..offset + chunk.len()].copy_from_slice(chunk);
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, "stream returned 2 bytes, expected 4 for hash hash-short");
+}
+
+#[test]
+fn copy_chunks_propagates_next_and_write_errors() {
+    let err = crate::transfer::copy_chunks(
+        4,
+        4,
+        "h",
+        || Err("stream read error: boom".to_string()),
+        |_, _| Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(err, "stream read error: boom");
+
+    let mut chunks = vec![vec![1u8]].into_iter().map(Some);
+    let err = crate::transfer::copy_chunks(
+        4,
+        4,
+        "h",
+        || Ok(chunks.next().flatten()),
+        |_, _| Err("could not write to the allocated raw vector".to_string()),
+    )
+    .unwrap_err();
+    assert_eq!(err, "could not write to the allocated raw vector");
 }
 
 #[test]
@@ -483,4 +688,214 @@ fn reader_finish_serializes_with_in_flight_read() {
     reader.finish().unwrap();
     assert!(finished.load(Ordering::SeqCst));
     worker.join().unwrap();
+}
+
+#[test]
+fn relative_destination_redaction_preserves_error_words() {
+    use std::path::Path;
+
+    let text = "HTTP status mismatch at a/out.bin under a (available)";
+    let (_, sanitized) = crate::transfer::strip_dest_path(text, Path::new("a/out.bin"));
+    assert_eq!(sanitized, "HTTP status mismatch at <path> under <path> (available)");
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn disk_write_error_enriches_errno_and_strips_dest_path() {
+    use std::path::Path;
+    use xet::xet_session::SessionError;
+
+    let dest = Path::new("/tmp/rxet-secret-dir/.payload.bin-123.part");
+    #[cfg(unix)]
+    let cases = [
+        (
+            "File reconstruction error: IO Error: No space left on device (os error 28) at /tmp/rxet-secret-dir/.payload.bin-123.part",
+            "ENOSPC",
+            "StorageFull",
+            "os error 28",
+        ),
+        (
+            "File reconstruction error: IO Error: Permission denied (os error 13) in /tmp/rxet-secret-dir",
+            "EACCES",
+            "PermissionDenied",
+            "os error 13",
+        ),
+        (
+            "File reconstruction error: IO Error: Read-only file system (os error 30) at /tmp/rxet-secret-dir/.payload.bin-123.part",
+            "EROFS",
+            "ReadOnlyFilesystem",
+            "os error 30",
+        ),
+    ];
+    #[cfg(windows)]
+    let cases = [
+        (
+            "File reconstruction error: IO Error: Disk full (os error 112) at /tmp/rxet-secret-dir/.payload.bin-123.part",
+            "ERROR_DISK_FULL",
+            "StorageFull",
+            "os error 112",
+        ),
+        (
+            "File reconstruction error: IO Error: Access denied (os error 5) in /tmp/rxet-secret-dir",
+            "ERROR_ACCESS_DENIED",
+            "PermissionDenied",
+            "os error 5",
+        ),
+    ];
+
+    for (raw, errno, kind, code) in cases {
+        let err = SessionError::from(std::io::Error::other(raw));
+        let formatted = crate::transfer::format_session_error(&err, "finish error", "tok-secret", Some(dest));
+        assert!(formatted.contains("disk write failed"), "{formatted}");
+        assert!(formatted.contains(errno), "expected {errno} in {formatted}");
+        assert!(formatted.contains(kind), "expected {kind} in {formatted}");
+        assert!(formatted.contains(code), "expected {code} in {formatted}");
+        assert!(!formatted.contains("/tmp/rxet-secret-dir"), "{formatted}");
+        assert!(!formatted.contains(".payload.bin-123.part"), "{formatted}");
+    }
+
+    let code = if cfg!(windows) { 5 } else { 13 };
+    let err = SessionError::from(std::io::Error::from_raw_os_error(code));
+    let path = format!("{code}/out.part");
+    let formatted =
+        crate::transfer::format_session_error(&err, "finish error", "", Some(Path::new(&path)));
+    assert!(formatted.contains(&format!("os error {code}")), "{formatted}");
+
+    let wz = SessionError::from(std::io::Error::new(
+        std::io::ErrorKind::WriteZero,
+        "write_vectored returned 0 with non-empty buffers",
+    ));
+    let formatted = crate::transfer::format_session_error(&wz, "finish error", "", Some(dest));
+    assert!(formatted.contains("disk write failed (WriteZero)"), "{formatted}");
+}
+
+#[test]
+fn network_os_error_without_dest_is_not_labeled_disk_write() {
+    use xet::xet_session::SessionError;
+
+    let err = SessionError::from(std::io::Error::other("Connection refused (os error 111)"));
+    let formatted = crate::transfer::format_session_error(&err, "stream read error", "tok", None);
+    assert!(!formatted.contains("disk write failed"), "{formatted}");
+    assert!(formatted.contains("Connection refused (os error 111)"), "{formatted}");
+}
+
+#[test]
+fn extract_http_status_matches_only_http_forms() {
+    assert_eq!(
+        crate::transfer::extract_http_status("Request error: HTTP status client error (401 Unauthorized)"),
+        Some(401)
+    );
+    assert_eq!(
+        crate::transfer::extract_http_status("HTTP status server error (503 Service Unavailable)"),
+        Some(503)
+    );
+    assert_eq!(
+        crate::transfer::extract_http_status("HTTP/1.1 429 Too Many Requests"),
+        Some(429)
+    );
+    assert_eq!(
+        crate::transfer::extract_http_status("HTTP 502 Bad Gateway"),
+        Some(502)
+    );
+    assert_eq!(
+        crate::transfer::extract_http_status("unexpected status code 403"),
+        Some(403)
+    );
+    assert_eq!(
+        crate::transfer::extract_http_status("expected 500 bytes, got 404"),
+        None
+    );
+    assert_eq!(
+        crate::transfer::extract_http_status("domain: http://127.0.0.1:50012/xorb/term"),
+        None
+    );
+    assert_eq!(
+        crate::transfer::extract_http_status("os error 404"),
+        None
+    );
+    assert_eq!(
+        crate::transfer::extract_http_status("status 4010"),
+        None
+    );
+}
+
+#[test]
+fn http_status_retry_hints_and_token_redaction() {
+    use std::path::Path;
+    use xet::xet_session::SessionError;
+
+    let tok = "rxet-secret-bearer-999";
+    let dest = Path::new("/tmp/rxet-http-dir/.out.part");
+    let cases = [
+        ("Request error: HTTP status client error (401 Unauthorized) tok=rxet-secret-bearer-999", "HTTP 401", "not retryable with current token"),
+        ("Request error: HTTP status client error (403 Forbidden)", "HTTP 403", "not retryable: access forbidden"),
+        ("Request error: HTTP status client error (404 Not Found)", "HTTP 404", "not retryable: resource not found"),
+        ("Request error: HTTP status client error (416 Range Not Satisfiable)", "HTTP 416", "not retryable: range not satisfiable"),
+        ("Request error: HTTP status client error (429 Too Many Requests)", "HTTP 429", "retryable: rate limited"),
+        ("Request error: HTTP status server error (500 Internal Server Error)", "HTTP 500", "retryable: transient server error"),
+        ("Request error: HTTP status server error (501 Not Implemented)", "HTTP 501", "not retryable: server does not implement"),
+        ("Request error: HTTP status server error (503 Service Unavailable)", "HTTP 503", "retryable: transient server error"),
+        ("Request error: HTTP status client error (408 Request Timeout)", "HTTP 408", "retryable: request timed out"),
+    ];
+
+    for (raw, status_tag, hint) in cases {
+        let err = SessionError::other(raw);
+        let formatted = crate::transfer::format_session_error(&err, "finish error", tok, Some(dest));
+        assert!(formatted.contains(status_tag), "expected {status_tag} in {formatted}");
+        assert!(formatted.contains(hint), "expected {hint} in {formatted}");
+        assert!(!formatted.contains(tok), "token leaked in {formatted}");
+    }
+
+    let err = SessionError::other("HTTP status client error (401 Unauthorized) at 401/out.part");
+    let formatted =
+        crate::transfer::format_session_error(&err, "finish error", tok, Some(Path::new("401/out.part")));
+    assert!(formatted.contains("HTTP 401; not retryable with current token"), "{formatted}");
+    assert!(!formatted.contains("401/out.part"), "{formatted}");
+
+    let err = SessionError::other("network reset at tmp/status 503/out.part");
+    let formatted = crate::transfer::format_session_error(
+        &err, "finish error", tok, Some(Path::new("tmp/status 503/out.part")),
+    );
+    assert!(!formatted.contains("HTTP 503"), "{formatted}");
+    assert!(!formatted.contains("status 503"), "{formatted}");
+
+    assert!(crate::transfer::redact_token("Bearer rxet-secret-bearer-999", tok).contains("[REDACTED]"));
+    assert_eq!(crate::transfer::redact_token("unchanged", ""), "unchanged");
+
+    let mismatch = SessionError::other(
+        "File size mismatch: expected 65537 bytes but downloaded 65536 bytes tok=rxet-secret-bearer-999",
+    );
+    assert_eq!(
+        crate::transfer::format_download_error(65537, &mismatch, "finish error", tok, dest),
+        "downloaded size does not match file_size: expected 65537 bytes, got 65536 bytes"
+    );
+
+    let err_with_token = SessionError::other("HTTP status client error (401 Unauthorized) rxet-secret-bearer-999");
+    let out = crate::transfer::format_download_error(100, &err_with_token, "finish error", tok, dest);
+    assert!(out.contains("HTTP 401"), "{out}");
+    assert!(!out.contains(tok), "{out}");
+    assert!(out.contains("[REDACTED]"), "{out}");
+
+    let reset = SessionError::other("network reset");
+    assert_eq!(
+        crate::transfer::format_download_error(100, &reset, "download error", tok, dest),
+        format!("download error: {reset}")
+    );
+}
+
+#[test]
+fn http_retry_hint_uses_error_variants_without_numeric_status() {
+    use xet::xet_session::SessionError;
+
+    // `SessionError` is `#[non_exhaustive]` and variants are constructed via `From` impls here.
+    let timeout = SessionError::from(std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out"));
+    assert!(crate::transfer::http_retry_hint(None, &timeout).is_none());
+    assert_eq!(
+        crate::transfer::http_retry_hint(Some(429), &SessionError::other("busy")),
+        Some((Some(429), "retryable: rate limited; back off before retrying"))
+    );
+    assert_eq!(
+        crate::transfer::http_retry_hint(Some(400), &SessionError::other("bad request")),
+        Some((Some(400), "not retryable: client error"))
+    );
 }

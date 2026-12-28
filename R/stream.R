@@ -12,7 +12,7 @@
 #'
 #' @details
 #' The file bytes are returned as a `raw()` vector, with the whole file buffered
-#' in memory. This vector can be passed to [xet_open_connection()]
+#' in memory. This vector can be wrapped with [rawConnection()]
 #' to create an R connection, or used directly with downstream functions
 #' like `arrow::read_parquet()` via a temporary file.
 #'
